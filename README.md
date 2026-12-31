@@ -2,7 +2,7 @@
 
 `igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and building R4 JSON packages and English development sites offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
 
-**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). The [US Core site comparison](docs/us-core-links.md) checks 59 rendered profiles and full-site QA with one pinned HL7 template family. The [mCODE 4.0.0 comparison](docs/mcode.md) covers an additional 53 profiles and a local HL7 template overlay. The [post-0.0.2 comparison](docs/r4-qa.md) covers reference slices, inherited invariants and visible QA on both guides. Link counts and suppressed messages still differ. Keep the HL7 Publisher for production QA and release publication.
+**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). The [US Core site comparison](docs/us-core-links.md) checks 59 rendered profiles and full-site QA with one pinned HL7 template family. The [mCODE 4.0.0 comparison](docs/mcode.md) covers an additional 53 profiles and a local HL7 template overlay. The [0.0.3 comparison](docs/r4-003.md) checks snapshot fields, narrative links, reference slices and full-site QA on both guides. Link counts and suppressed messages still differ. Keep the HL7 Publisher for production QA and release publication.
 
 ## Download the standalone CLI
 
@@ -17,7 +17,7 @@ The binary uses a local unpacked FHIR package cache. Guide dependencies and HL7 
 
 ## Try the clinic guide
 
-Build with stable Rust. The first build needs access to the Rust crate registry and the pinned Maki Git revision, or a populated Cargo cache.
+Build with stable Rust. The first build needs access to the Rust crate registry and the pinned Maki and FHIRSchema Git revisions, or a populated Cargo cache.
 
 ```sh
 cargo build --locked

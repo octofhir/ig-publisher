@@ -1,5 +1,7 @@
 # R4 QA after the 0.0.2 release
 
+For the subsequent narrative and link changes see [0.0.3](r4-003.md).
+
 The full offline builds below use Java Publisher 3.0.12 and a release-mode igpub with [FHIRSchema 1b1cd4e](https://github.com/octofhir/fhirschema-rs/commit/1b1cd4eb0e83cd13f6c2c11541659515b492fd91). The published 0.0.2 binaries predate these changes.
 
 ## Results

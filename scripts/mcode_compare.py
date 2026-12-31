@@ -11,6 +11,7 @@ from reference import require
 from us_core_compare import narratives
 from us_core_render import profile_comparison, qa_compare
 from us_core_semantics import changes, delta, profile_types, xref
+from us_core_semantics import narratives as narrative_links
 from us_core_site import inspect, invariants
 
 
@@ -35,11 +36,27 @@ def package(out):
     return members, status, names
 
 
+def snapshot_differences(left, right):
+    differences = []
+    for a, b in zip(left["element"], right["element"], strict=True):
+        for key in ("min", "max", "mustSupport", "isModifier", "isModifierReason", "isSummary",
+                    "type", "slicing", "condition"):
+            if a.get(key) != b.get(key):
+                differences.append([a["id"], key, a.get(key), b.get(key)])
+        for key in ("strength", "valueSet"):
+            x, y = [e.get("binding", {}).get(key) for e in (a, b)]
+            if x != y:
+                differences.append([a["id"], "binding." + key, x, y])
+    return differences
+
+
 def compare(java, native):
     a, x, h, l, m, b, r = inspect(java, 349)
     c, y, k, n, o, d, s = inspect(native, 349)
     left, lj, lf = package(java)
     right, rj, rf = package(native)
+    jlinks, jcodes, jbroken, jinvalid = narrative_links(java / "en")
+    nlinks, ncodes, nbroken, ninvalid = narrative_links(native / "en")
     fields = Counter()
     snapshots = {}
     for f in sorted(r.keys() & s.keys()):
@@ -53,6 +70,7 @@ def compare(java, native):
             "java": len(one),
             "native": len(two),
             "ordered": one == two,
+            "element_differences": snapshot_differences(r[f]["snapshot"], s[f]["snapshot"]),
             "invariants": len(invariants(r[f]["snapshot"])),
             "same_invariants": invariants(r[f]["snapshot"]) == invariants(s[f]["snapshot"]),
             "missing": sorted(set(one) - set(two)),
@@ -84,6 +102,10 @@ def compare(java, native):
         "package_files": delta(lf, rf),
         "package": delta(set(left), set(right)),
         "package_paths": delta(set(left.values()), set(right.values())),
+        "relative_links": delta(jlinks, nlinks),
+        "terminology_links": delta(jcodes - jbroken, ncodes - nbroken),
+        "invalid_narratives": {"java": jinvalid, "native": ninvalid},
+        "broken_narratives": {"java": sorted(jbroken), "native": sorted(nbroken)},
         "narratives": delta(set(lj), set(rj)),
         "status_differences": sorted(
             f for f in lj.keys() & rj.keys() if lj[f] != rj[f]
@@ -130,3 +152,20 @@ if __name__ == "__main__":
         diagnostics["shared"] and not diagnostics["native_only"] and not diagnostics["java_only"],
         "Non-link diagnostics differ",
     )
+    require(
+        not any(x["element_differences"] for x in result["snapshots"].values()),
+        "Snapshot fields differ",
+    )
+    for key in ("types", "choices", "slicing"):
+        require(not result[key]["differences"], f"Rendered {key} differ")
+    require(not result["tabs"]["differences"], "Profile semantics differ")
+    require(
+        not result["status_differences"]
+        and not result["narratives"]["java_only"]
+        and not result["narratives"]["native_only"],
+        "Narrative coverage or status differs",
+    )
+    for key in ("relative_links", "terminology_links"):
+        require(not result[key]["java_only"], f"Missing narrative {key}")
+    require(not result["invalid_narratives"]["native"], "Malformed narrative")
+    require(not result["broken_narratives"]["native"], "Unresolved narrative destination")

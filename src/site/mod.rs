@@ -542,7 +542,21 @@ pub(crate) fn profile_narratives(p: &mut Project, cache: &Path, generated: &BTre
             .get(&format!("{}-diff-en.xhtml", job.stem))
             .filter(|x| !x.is_empty())
         {
-            let table = table.replace(" data-fhir=\"generated\"", "");
+            let mut table = table.replace(" data-fhir=\"generated\"", "");
+            if v["abstract"] == true
+                && let Some(canonical) = v["url"].as_str()
+            {
+                let children = jobs
+                    .iter()
+                    .filter(|other| {
+                        s(&other.v["baseDefinition"]).split('|').next() == Some(canonical)
+                    })
+                    .map(|other| fragments::link(s(&other.v["url"]), &jobs))
+                    .collect::<Vec<_>>();
+                if !children.is_empty() {
+                    table.push_str(&format!("<p>Derived profiles: {}</p>", children.join(", ")));
+                }
+            }
             result.push((
                 key,
                 format!(

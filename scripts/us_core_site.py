@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from reference import require
 from us_core_render import compare as compare_rendering
+from us_core_compare import narratives
 from us_core_semantics import compare as compare_semantics
 
 LINK = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
@@ -143,6 +144,14 @@ def compare(java, native):
         for key in r[f].keys() | s[f].keys()
         if r[f].get(key) != s[f].get(key)
     )
+    def narrative_status(resources):
+        status = {}
+        for filename, resource in resources.items():
+            narratives(resource, filename, status)
+        return status
+
+    left_status, right_status = map(narrative_status, (r, s))
+    require(left_status == right_status, "Narrative locations or status differ")
     archives = {}
     for group in ("definitions", "examples"):
         for fmt in ("xml", "json", "ttl"):
@@ -254,6 +263,14 @@ def compare(java, native):
     qa = rendering["qa"]
     # The Java QA log counts occurrences. The shared scan counts distinct targets.
     residual = Counter()
+    audit_file = native / "link-audit.json"
+    audit = json.loads(audit_file.read_bytes()) if audit_file.exists() else {}
+    archived = {
+        page: {unquote(url): (url, count) for url, count in links.items()}
+        for page, links in audit.get("unchecked_releases", {}).items()
+    }
+    checked_pages = {}
+    rewrites = audit.get("rewritten", {})
     for level, page, href, count in qa["java_only_locations"]:
         url = urlsplit(href)
         target = (
@@ -262,7 +279,20 @@ def compare(java, native):
             else page
         )
         link = (page, target, url.fragment)
-        if level != "error" or link not in m | b:
+        # Verify the actual output, including replacement page and fragment.
+        replacement = rewrites.get(page, {}).get(href)
+        if level == "error" and replacement:
+            dst = urlsplit(replacement)
+            relative = (page, "en/" + dst.path, dst.fragment)
+            require(relative in n and relative not in o | d, f"Broken rewrite {relative}")
+            residual["rewritten_to_verified_target"] += count
+        elif level == "error" and href in archived.get(page, {}):
+            raw, reported = archived[page][href]
+            if page not in checked_pages:
+                checked_pages[page] = Counter(map(html.unescape, LINK.findall((native / page).read_text())))
+            require(reported == count == checked_pages[page][raw], f"Release link count changed {href}")
+            residual["unchecked_releases"] += count
+        elif level != "error" or link not in m | b:
             residual["unexplained"] += count
         elif link in n:
             residual["resolves_in_native"] += count
@@ -275,6 +305,7 @@ def compare(java, native):
         "navigation": navigation,
         "snapshot_field_changes": dict(sorted(snapshot_changes.items())),
         "profiles": profiles,
+        "narrative_statuses": len(left_status),
         "invariants": invariant_count,
         "elements": elements,
         "archives": archives,

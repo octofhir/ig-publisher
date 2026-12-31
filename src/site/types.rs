@@ -63,7 +63,13 @@ fn target(url: &str, jobs: &[Job], base: bool) -> String {
     }
 }
 
-fn extension(url: &str, jobs: &[Job], desc: &mut String, cache: &Path) -> Option<String> {
+fn extension(
+    url: &str,
+    expanded: bool,
+    jobs: &[Job],
+    desc: &mut String,
+    cache: &Path,
+) -> Option<String> {
     let key = url.split('|').next()?;
     let ext = jobs.iter().find(|j| j.v["url"] == key);
     let definition_data;
@@ -110,7 +116,7 @@ fn extension(url: &str, jobs: &[Job], desc: &mut String, cache: &Path) -> Option
     desc.push_str(&format!("<br/>URL: {}", anchor(&href, key)));
     let value =
         rows(&definition["snapshot"]["element"]).find(|v| v["path"] == "Extension.value[x]")?;
-    if value["max"] == "0" {
+    if expanded || value["max"] == "0" {
         return Some("(Complex)".to_string());
     }
     if let Some(url) = value["binding"]["valueSet"].as_str() {
@@ -159,6 +165,16 @@ pub(super) fn one(ty: &Value, jobs: &[Job], choice: bool) -> String {
     t
 }
 
+// When a profile further constrains the children of a referenced
+// extension, their own rows carry the types and bindings.
+fn expanded_extension(sd: &Value, e: &Value) -> bool {
+    let Some(id) = e["id"].as_str() else {
+        return false;
+    };
+    let prefix = format!("{id}.");
+    rows(&sd["differential"]["element"]).any(|child| s(&child["id"]).starts_with(&prefix))
+}
+
 pub(super) fn display(
     sd: &Value,
     e: &Value,
@@ -182,7 +198,7 @@ pub(super) fn display(
     }
     if e["type"][0]["code"] == "Extension"
         && let Some(url) = e["type"][0]["profile"][0].as_str()
-        && let Some(typ) = extension(url, jobs, desc, cache)
+        && let Some(typ) = extension(url, expanded_extension(sd, e), jobs, desc, cache)
     {
         return typ;
     }
@@ -202,6 +218,18 @@ pub(super) fn display(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extension_children_belong_to_the_exact_slice() {
+        let sd = json!({"differential":{"element":[{"id":"Patient.extension:trial.value[x]"}]}});
+        assert!(expanded_extension(
+            &sd,
+            &json!({"id":"Patient.extension:trial"})
+        ));
+        assert!(!expanded_extension(
+            &sd,
+            &json!({"id":"Patient.extension:tri"})
+        ));
+    }
     #[test]
     fn use_fhir_primitive_and_target_profiles() {
         let id = json!({"code":"http://hl7.org/fhirpath/System.String","extension":[{"url":"http://hl7.org/fhir/StructureDefinition/structuredefinition-fhir-type","valueUrl":"id"}]});

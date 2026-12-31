@@ -65,6 +65,11 @@ pub fn expand(
             );
         }
     }
+    let local = project
+        .resources
+        .values()
+        .filter_map(|r| r.data["url"].as_str().map(String::from))
+        .collect::<BTreeSet<_>>();
     for resource in project.resources.values_mut() {
         let sd = &mut resource.data;
         if sd["resourceType"] != "StructureDefinition" {
@@ -86,6 +91,15 @@ pub fn expand(
             .with_context(|| format!("expanding {url}"))?;
         for row in &mut elements {
             catalog.profile_rules(row)?;
+            if let Some(profile) = row
+                .pointer("/type/0/profile/0")
+                .and_then(Value::as_str)
+                .and_then(|u| u.split('|').next())
+                && let Some(def) = catalog.profiles.get(profile)
+                && (profile.starts_with(CORE) || local.contains(profile))
+            {
+                annotate_profile(row, def);
+            }
         }
         sd["snapshot"] = json!({"element":elements});
     }
@@ -133,6 +147,34 @@ fn correct_vital_signs(elements: &mut [Value], core: bool) {
     }
 }
 
+// Publisher annotates profiled primitives in the companion array.
+// Keep authored metadata intact and never infer a constraint mode for
+// alternatives, extension slices or an unresolved profile version.
+fn annotate_profile(row: &mut Value, profile: &Value) {
+    let Some([ty]) = row["type"].as_array().map(Vec::as_slice) else {
+        return;
+    };
+    let Some([canonical]) = ty["profile"].as_array().map(Vec::as_slice) else {
+        return;
+    };
+    if ty["code"] == "Extension"
+        || ty["code"] != profile["type"]
+        || !ty["_profile"].is_null()
+        || canonical
+            .as_str()
+            .and_then(|u| u.split_once('|'))
+            .is_some_and(|(_, v)| profile["version"] != v)
+    {
+        return;
+    }
+    let mode = match profile["kind"].as_str() {
+        Some("resource") if row["base"]["path"] == "Bundle.entry.resource" => "partial",
+        Some("complex-type") => "full",
+        _ => return,
+    };
+    row["type"][0]["_profile"] = json!([{"extension":[{"url":"http://hl7.org/fhir/tools/StructureDefinition/type-profile-constraints","valueCode":mode}]}]);
+}
+
 fn align_slices(diff: &mut [Value]) -> Result<()> {
     let declared = diff
         .iter()
@@ -174,7 +216,7 @@ impl Catalog<'_> {
             return Ok(());
         };
         if ty["code"] == "Extension" {
-            let mut rules = json!({"condition":["ele-1"]});
+            let mut rules = json!({});
             let (url, ver) = profile
                 .split_once('|')
                 .map_or((profile, None), |(u, v)| (u, Some(v)));
@@ -220,11 +262,17 @@ impl Catalog<'_> {
             .profiles
             .get(url)
             .is_some_and(|sd| sd["kind"] == "resource" && sd["type"] == code)
-            && row["mustSupport"].is_null()
+            && (row["mustSupport"].is_null() || row["base"]["path"] == "Bundle.entry.resource")
         {
             let base = self.resolve(profile, code)?;
-            if base.first().is_some_and(|r| r["mustSupport"] == true) {
-                row["mustSupport"] = json!(true);
+            if let Some(root) = base.first() {
+                if row["mustSupport"].is_null() && root["mustSupport"] == true {
+                    row["mustSupport"] = json!(true);
+                }
+                if row["base"]["path"] == "Bundle.entry.resource" && root["isSummary"].is_boolean()
+                {
+                    row["isSummary"] = root["isSummary"].clone();
+                }
             }
             return Ok(());
         }
@@ -402,6 +450,16 @@ impl Catalog<'_> {
                 }
                 slice.as_object_mut().unwrap().remove("slicing");
                 slice.as_object_mut().unwrap().remove("mustSupport");
+                // A new DomainResource extension slicing group carries
+                // ele-1. Reusing a sliced base preserves its existing conditions.
+                if slice["base"]["path"] == "DomainResource.extension"
+                    && !inherited
+                        .iter()
+                        .any(|prior| prior["id"] == prefix && prior["slicing"].is_object())
+                    && slice["condition"].is_null()
+                {
+                    slice["condition"] = json!(["ele-1"]);
+                }
                 slice["id"] = json!(key);
                 slice["min"] = json!(0);
                 let mut branch = vec![slice];
@@ -433,6 +491,19 @@ impl Catalog<'_> {
             .find(|e| e["id"] == key)
             .context("unknown differential element")?;
         ensure!(row["path"] == change["path"], "path does not match base");
+        // Keep the base modifier semantics of an existing choice. The
+        // author's flag and rationale remain in the differential.
+        if row["path"].as_str().is_some_and(|p| p.ends_with("[x]"))
+            && row["isModifier"].is_boolean()
+            && change.get("isModifier").is_some()
+            && row["isModifier"] != change["isModifier"]
+        {
+            let mut narrowed = change.clone();
+            let fields = narrowed.as_object_mut().context("invalid choice")?;
+            fields.remove("isModifier");
+            fields.remove("isModifierReason");
+            return overlay(row, &narrowed);
+        }
         overlay(row, change)
     }
 }
@@ -655,6 +726,41 @@ fn overlay(row: &mut Value, change: &Value) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn choice_modifiers_are_inherited_without_changing_the_differential() {
+        let mut catalog = Catalog {
+            core: Path::new("."),
+            versions: &BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            expanded: BTreeMap::new(),
+            active: BTreeSet::new(),
+        };
+        let mut elements = vec![
+            json!({"id":"Observation.value[x]","path":"Observation.value[x]","min":0,"max":"1","isModifier":false}),
+        ];
+        let change = json!({"id":"Observation.value[x]","path":"Observation.value[x]","min":1,"isModifier":true,"isModifierReason":"authored"});
+        catalog.apply(&mut elements, &change, "urn:base").unwrap();
+        assert_eq!(elements[0]["isModifier"], false);
+        assert!(elements[0].get("isModifierReason").is_none());
+        assert_eq!(elements[0]["min"], 1);
+        assert_eq!(change["isModifierReason"], "authored");
+    }
+    #[test]
+    fn profiled_type_annotation_never_overwrites_metadata_or_mismatches_a_version() {
+        let mut e = json!({"type":[{"code":"Quantity","profile":["urn:q|1"]}]});
+        let mut def = json!({"type":"Quantity","kind":"complex-type","version":"2"});
+        annotate_profile(&mut e, &def);
+        assert!(e["type"][0].get("_profile").is_none());
+        def["version"] = json!("1");
+        annotate_profile(&mut e, &def);
+        assert_eq!(
+            e["type"][0]["_profile"][0]["extension"][0]["valueCode"],
+            "full"
+        );
+        e["type"][0]["_profile"] = json!([{"id":"authored"}]);
+        annotate_profile(&mut e, &def);
+        assert_eq!(e["type"][0]["_profile"][0]["id"], "authored");
+    }
     #[test]
     fn inherit_extension_rules_once_without_overwriting_authored_constraints() {
         let mut catalog = Catalog {

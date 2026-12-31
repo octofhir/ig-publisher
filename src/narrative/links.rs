@@ -11,6 +11,9 @@ pub(crate) struct Links {
     systems: BTreeMap<String, String>,
     naming_systems: BTreeMap<String, String>,
     terminology_base: String,
+    system_bases: BTreeMap<String, String>,
+    pub(super) definitions: BTreeMap<(String, String), (String, String)>,
+    pub(super) template_types: BTreeSet<String>,
 }
 fn safe(s: &str) -> bool {
     !s.is_empty()
@@ -24,6 +27,12 @@ pub(super) fn anchor(path: &str, body: &str) -> String {
     )
 }
 pub(crate) fn external(key: &str) -> Option<String> {
+    if let Some(list) = key
+        .strip_prefix("http://loinc.org/vs/")
+        .filter(|s| s.starts_with("LL") && safe(s))
+    {
+        return Some(format!("https://loinc.org/{list}/"));
+    }
     if let Some(id) = key.strip_prefix("http://cts.nlm.nih.gov/fhir/ValueSet/")
         && safe(id)
     {
@@ -43,6 +52,9 @@ pub(crate) fn external(key: &str) -> Option<String> {
 impl Links {
     pub(crate) fn index(p: &Project, cache: &Path) -> Self {
         let mut links = Self::default();
+        if let Some(url) = p.guide["url"].as_str() {
+            links.local.insert(url.into(), "index.html".into());
+        }
         for r in p.resources.values() {
             let t = r.data["resourceType"].as_str().unwrap_or_default();
             let id = r.data["id"].as_str().unwrap_or_default();
@@ -110,8 +122,120 @@ impl Links {
                 }
             }
         }
+        links.load_definitions(p, &dir, cache);
         links
     }
+
+    // Only read trusted package paths for explicitly enumerated codes.
+    fn load_definitions(&mut self, p: &Project, tho: &Path, cache: &Path) {
+        let mut wanted = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let liquid = cache.join("fhir2.base.template#1.1.1/liquid");
+        for resource in p.resources.values() {
+            let v = &resource.data;
+            if let Some(kind) = v["resourceType"].as_str().filter(|s| safe(s))
+                && liquid.join(format!("{kind}.liquid")).is_file()
+            {
+                self.template_types.insert(kind.to_owned());
+            }
+            if v["resourceType"] != "ValueSet" {
+                continue;
+            }
+            for part in ["include", "exclude"] {
+                for inc in v["compose"][part].as_array().into_iter().flatten() {
+                    if let Some(url) = inc["system"].as_str()
+                        && inc["version"].is_null()
+                        && let Some(items) = inc["concept"].as_array()
+                    {
+                        wanted
+                            .entry(url)
+                            .or_default()
+                            .extend(items.iter().filter_map(|c| c["code"].as_str()));
+                    }
+                }
+            }
+        }
+        fn collect(data: &Value, system: &str, codes: &BTreeSet<&str>, links: &mut Links) {
+            for c in data["concept"].as_array().into_iter().flatten() {
+                if let Some(code) = c["code"].as_str().filter(|s| codes.contains(s)) {
+                    let field = |name: &str| c[name].as_str().unwrap_or_default().to_owned();
+                    links.definitions.insert(
+                        (system.into(), code.into()),
+                        (field("display"), field("definition")),
+                    );
+                }
+                collect(c, system, codes, links);
+            }
+        }
+        // The newest package can contain an older release of a particular
+        // CodeSystem. For an unversioned enumeration compare resource versions
+        // within the guide dependencies, never unrelated installed packages.
+        let imports: BTreeSet<_> = p
+            .report
+            .dependencies
+            .iter()
+            .filter(|id| {
+                id.split_once('#')
+                    .is_some_and(|(n, v)| crate::package::token(n) && crate::package::token(v))
+            })
+            .filter_map(|id| {
+                let manifest = cache.join(id).join("package/package.json");
+                if manifest.is_symlink() {
+                    return None;
+                }
+                let data = read_json(&manifest).ok()?;
+                let v = data["dependencies"]["hl7.terminology.r4"].as_str()?;
+                crate::messages::release(v).map(|_| v.to_owned())
+            })
+            .collect();
+        for (system, codes) in wanted {
+            let file = if let Some(id) = self.systems.get(system) {
+                tho.join(format!("CodeSystem-{id}.json"))
+            } else if let Some(id) = system
+                .strip_prefix("http://hl7.org/fhir/")
+                .filter(|s| safe(s))
+            {
+                cache.join(format!(
+                    "hl7.fhir.r4.core#4.0.1/package/CodeSystem-{id}.json"
+                ))
+            } else {
+                continue;
+            };
+            if file.is_file()
+                && !file.is_symlink()
+                && let Ok(mut cs) = read_json(&file)
+                && cs["resourceType"] == "CodeSystem"
+                && cs["url"] == system
+                && cs["content"] == "complete"
+            {
+                if let Some(id) = self.systems.get(system) {
+                    for ver in &imports {
+                        let candidate = cache.join(format!(
+                            "hl7.terminology.r4#{ver}/package/CodeSystem-{id}.json"
+                        ));
+                        if candidate != file
+                            && candidate.is_file()
+                            && !candidate.is_symlink()
+                            && let Ok(other) = read_json(&candidate)
+                            && other["url"] == system
+                            && other["resourceType"] == "CodeSystem"
+                            && other["content"] == "complete"
+                            && let (Some(a), Some(b)) = (
+                                cs["version"].as_str().and_then(crate::messages::release),
+                                other["version"].as_str().and_then(crate::messages::release),
+                            )
+                            && b > a
+                        {
+                            self.system_bases
+                                .insert(system.into(), format!("http://terminology.hl7.org/{ver}"));
+                            cs = other;
+                        }
+                    }
+                }
+                collect(&cs, system, &codes, self);
+            }
+        }
+    }
+
     pub(super) fn markdown(&self, raw: &str) -> String {
         static LOCAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\[([^\]\n]+)\]\(([a-zA-Z0-9._-]+\.html)(#[a-zA-Z0-9._:-]+)?\)")
@@ -134,6 +258,9 @@ impl Links {
         result.push_str(&escape(&raw[offset..]));
         result
     }
+    fn system_base(&self, key: &str) -> &str {
+        self.system_bases.get(key).unwrap_or(&self.terminology_base)
+    }
     pub(super) fn resolve(&self, value: &str) -> Option<String> {
         let key = value.split('|').next()?;
         self.local
@@ -143,7 +270,7 @@ impl Links {
             .or_else(|| {
                 self.systems
                     .get(key)
-                    .map(|id| format!("{}/CodeSystem-{id}.html", self.terminology_base))
+                    .map(|id| format!("{}/CodeSystem-{id}.html", self.system_base(key)))
             })
             .or_else(|| {
                 self.naming_systems
@@ -173,7 +300,10 @@ impl Links {
                 } else if let Some(page) = self.local.get(system) {
                     page.clone()
                 } else if let Some(id) = self.systems.get(system) {
-                    format!("{}/CodeSystem-{id}.html#{id}-{code}", self.terminology_base)
+                    format!(
+                        "{}/CodeSystem-{id}.html#{id}-{code}",
+                        self.system_base(system)
+                    )
                 } else {
                     return label;
                 }

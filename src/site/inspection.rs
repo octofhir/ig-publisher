@@ -21,7 +21,7 @@ fn finding(
     });
 }
 
-static LINK: LazyLock<Regex> =
+pub(super) static LINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)<a\b[^>]*?\shref\s*=\s*["']([^"'<>]+)["']"#).unwrap());
 static SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>").unwrap()
@@ -53,7 +53,13 @@ impl Guide {
                 .collect(),
         }
     }
-    fn local(&self, url: &str) -> bool {
+    pub(super) fn page_path<'a>(&self, url: &'a str) -> Option<&'a str> {
+        if self.prefix == "/" || self.urls.contains(url) {
+            return None;
+        }
+        url.strip_prefix(&self.prefix)
+    }
+    pub(super) fn local(&self, url: &str) -> bool {
         self.prefix != "/"
             && url.starts_with(&self.prefix)
             && !matches!(
@@ -131,7 +137,7 @@ impl Guide {
             let href = html_escape::decode_html_entities(&cap[1]);
             if self.urls.contains(href.as_ref()) {
                 finding(report,file,"warning","canonical-link",&href,"An unversioned canonical link can open a different release. Use a relative page link.".into());
-            } else if self.local(&href) {
+            } else if self.local(&href) && !self.page_path(&href).is_some_and(links::archived) {
                 finding(
                     report,
                     file,

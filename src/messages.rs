@@ -336,7 +336,7 @@ pub fn suppress(p: &mut Project, root: &Path) -> Result<Vec<Issue>> {
 
 // Only recommend stable patch/minor updates already present in this R4 cache.
 // A different installed version never substitutes for the requested dependency.
-fn release(s: &str) -> Option<[u32; 3]> {
+pub(crate) fn release(s: &str) -> Option<[u32; 3]> {
     let mut parts = s.split('.');
     let v = [
         parts.next()?.parse().ok()?,

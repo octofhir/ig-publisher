@@ -100,6 +100,25 @@ impl Links {
         }
         let mut uses_extensions = false;
         self.fields(resource, &mut html, &mut uses_extensions, true);
+        // R4 uses renderer-specific status. Publication metadata and
+        // extensions on nested datatypes do not alone select "extensions".
+        let uses_extensions = resource["modifierExtension"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+            || self.template_types.contains(kind)
+            || match kind {
+                "StructureDefinition" => true,
+                "ValueSet" => uses_extensions,
+                "CodeSystem"
+                | "ImplementationGuide"
+                | "OperationDefinition"
+                | "SearchParameter"
+                | "ConceptMap"
+                | "Patient" => false,
+                _ => resource["extension"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty()),
+            };
         html.push_str("</div>");
         resource["text"]["status"] = json!(if uses_extensions {
             "extensions"
@@ -170,14 +189,26 @@ impl Links {
                 }
                 "meta" if value.get("profile").is_some() => self.fields(value, out, ext, false),
                 "extension" | "modifierExtension" => {
-                    *ext = true;
                     if k == "modifierExtension" {
                         out.push_str("<strong>Modifier</strong> ");
                     }
                     self.render(value, out, ext)
                 }
-                "reference" | "profile" | "targetProfile" | "supportedProfile" | "definition"
-                | "valueSet" | "questionnaire" | "system" | "url" | "valueCanonical" => {
+                "reference"
+                | "profile"
+                | "targetProfile"
+                | "supportedProfile"
+                | "definition"
+                | "valueSet"
+                | "questionnaire"
+                | "system"
+                | "url"
+                | "valueCanonical"
+                | "sourceCanonical"
+                | "targetCanonical"
+                | "implementationGuide"
+                | "source"
+                | "target" => {
                     for (i, x) in value
                         .as_array()
                         .map(Vec::as_slice)
@@ -219,11 +250,29 @@ impl Links {
                             v["system"].as_str().unwrap(),
                             c["code"].as_str().unwrap_or_default(),
                         );
+                        let definition = v["version"]
+                            .is_null()
+                            .then(|| {
+                                self.definitions.get(&(
+                                    v["system"].as_str().unwrap().into(),
+                                    c["code"].as_str().unwrap_or_default().into(),
+                                ))
+                            })
+                            .flatten();
+                        *ext |= definition.is_some();
+                        let display = c["display"]
+                            .as_str()
+                            .or_else(|| definition.map(|d| d.0.as_str()))
+                            .unwrap_or_default();
+                        let description = c["definition"]
+                            .as_str()
+                            .or_else(|| definition.map(|d| d.1.as_str()))
+                            .unwrap_or_default();
                         write!(
                             out,
                             "<li>{code} {} {}</li>",
-                            escape(c["display"].as_str().unwrap_or_default()),
-                            escape(c["definition"].as_str().unwrap_or_default())
+                            escape(display),
+                            escape(description)
                         )
                         .unwrap();
                     }
@@ -346,6 +395,26 @@ impl Links {
 mod tests {
     use super::*;
 
+    #[test]
+    fn narrative_status_uses_resolved_concepts_and_preserves_authored_display() {
+        let mut links = Links::default();
+        links.definitions.insert(
+            ("urn:cs".into(), "a".into()),
+            ("A".into(), "Local <definition>".into()),
+        );
+        let mut v = json!({"resourceType":"ValueSet","id":"vs","extension":[{"url":"urn:metadata"}],"compose":{"include":[{"system":"urn:cs","concept":[{"code":"a","display":"Override"}]}]}});
+        let mut plain = v.clone();
+        Links::default().generate_one(&mut plain, &BTreeSet::new());
+        assert_eq!(plain["text"]["status"], "generated");
+        links.generate_one(&mut v, &BTreeSet::new());
+        assert_eq!(v["text"]["status"], "extensions");
+        assert!(
+            v["text"]["div"]
+                .as_str()
+                .unwrap()
+                .contains("Override Local &lt;definition&gt;")
+        );
+    }
     #[test]
     fn generated_stub_gets_safe_xhtml_before_validation() {
         let mut resource = json!({
