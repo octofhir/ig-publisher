@@ -299,32 +299,34 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
             );
         }
         if data["resourceType"] == "ValueSet" {
-            for (i, include) in data
-                .pointer("/compose/include")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-            {
-                if let Some(system) = include["system"].as_str()
-                    && !complete.contains(system)
+            for group in ["include", "exclude"] {
+                for (i, include) in data["compose"]
+                    .get(group)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
                 {
-                    for (j, filter) in include["filter"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
+                    if let Some(system) = include["system"].as_str()
+                        && !complete.contains(system)
                     {
-                        if coded_filter(system, filter) {
-                            issue(
-                                "error",
-                                "unverified-filter-code",
-                                format!("ValueSet.compose.include[{i}].filter[{j}]"),
-                                format!(
-                                    "Cannot verify filter code {} without a complete local CodeSystem or terminology service for {system}.",
-                                    filter["value"]
-                                ),
-                            );
+                        for (j, filter) in include["filter"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .enumerate()
+                        {
+                            if coded_filter(system, filter) {
+                                issue(
+                                    "error",
+                                    "unverified-filter-code",
+                                    format!("ValueSet.compose.{group}[{i}].filter[{j}]"),
+                                    format!(
+                                        "Cannot verify filter code {} without a complete local CodeSystem or terminology service for {system}.",
+                                        filter["value"]
+                                    ),
+                                );
+                            }
                         }
                     }
                 }

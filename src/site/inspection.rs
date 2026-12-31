@@ -175,9 +175,8 @@ pub(super) fn prepare(
     now: DateTime<Utc>,
 ) -> Result<(Parts, BTreeMap<String, Value>)> {
     let mut versions = BTreeMap::new();
-    for param in rows(&p.guide["definition"]["parameter"]) {
-        let value = s(&param["value"]);
-        if param["code"] == "path-pages"
+    for (code, value) in parameters(&p.guide) {
+        if code == "path-pages"
             && matches!(
                 value,
                 "input/pagecontent" | "input/intro-notes" | "fsh-generated/includes"
@@ -199,7 +198,7 @@ pub(super) fn prepare(
                 }
             }
         }
-        if param["code"] == "path-expansion-params" {
+        if code == "path-expansion-params" {
             let candidate = root.join("fsh-generated/resources").join(value);
             if candidate.is_file() && candidate.canonicalize()?.starts_with(root) {
                 let params = read_json(&candidate)?;

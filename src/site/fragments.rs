@@ -100,6 +100,9 @@ pub(super) fn link(url: &str, jobs: &[Job]) -> String {
             esc(j.v["title"].as_str().unwrap_or(key))
         );
     }
+    if let Some((href, _)) = dependency(jobs, key) {
+        return format!(r#"<a href="{}">{}</a>"#, esc(&href), esc(url));
+    }
     if let Some(href) = crate::narrative::external(key) {
         return format!("<a href=\"{}\">{}</a>", esc(&href), esc(url));
     }
@@ -228,7 +231,26 @@ pub(super) fn profile(job: &Job, jobs: &[Job], parts: &mut Parts, cache: &Path, 
                 if e["constraint"].is_array() { "C" } else { "" }
             );
             let mut short = esc(s(&e["short"]));
-            let types = types::display(v, e, jobs, &mut short, cache);
+            let types = if differential
+                && v["type"] != "Extension"
+                && e["max"] == "0"
+                && key.ends_with("[x]")
+                && !rules["type"].is_array()
+            {
+                rows(&e["type"])
+                    .map(|ty| types::one(ty, jobs, false))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else if differential
+                && rules["type"].is_null()
+                && e["type"][0]["code"] == "Extension"
+                && let Some(url) = e["type"][0]["profile"][0].as_str()
+                && let Some((href, _)) = dependency(jobs, url.split('|').next().unwrap())
+            {
+                format!(r#"<a href="{}">{}</a>"#, esc(&href), esc(url))
+            } else {
+                types::display(v, e, jobs, &mut short, cache)
+            };
             if let Some(fields) = e.as_object() {
                 for (name, value) in fields {
                     if name.starts_with("fixed") || name.starts_with("pattern") {
@@ -240,7 +262,7 @@ pub(super) fn profile(job: &Job, jobs: &[Job], parts: &mut Parts, cache: &Path, 
                 }
             }
             if !differential || rules["slicing"].is_object() {
-                short.push_str(&profile::slicing(e));
+                short.push_str(&profile::slicing(rules));
             }
             let b = &e["binding"];
             binding_rows(&mut bindings, &id, &rules["binding"], jobs);
@@ -270,6 +292,13 @@ pub(super) fn profile(job: &Job, jobs: &[Job], parts: &mut Parts, cache: &Path, 
                 }
             }
             for rule in rows(&rules["constraint"]) {
+                if !differential
+                    && !job.dependencies.inherited
+                    && !rows(&v["differential"]["element"])
+                        .any(|elem| rows(&elem["constraint"]).any(|c| c["key"] == rule["key"]))
+                {
+                    continue;
+                }
                 constraints
                     .entry(esc(s(&rule["key"])))
                     .or_insert_with(|| (rule, Vec::new()))
@@ -305,7 +334,7 @@ pub(super) fn profile(job: &Job, jobs: &[Job], parts: &mut Parts, cache: &Path, 
                     .elements
                     .iter()
                     .any(|(_, x, _)| x.starts_with(&format!("{display}.")));
-            if !(scope == "snapshot" && e["max"] == "0" && key.ends_with("[x]")) {
+            if !(!differential && e["max"] == "0" && key.ends_with("[x]")) {
                 let mut anchor = |value: &str| {
                     let fragment = format!("{hierarchy}{}", esc(value).replace("[x]", "_x_"));
                     let count = hierarchy_ids.entry(fragment.clone()).or_default();
@@ -359,7 +388,14 @@ pub(super) fn profile(job: &Job, jobs: &[Job], parts: &mut Parts, cache: &Path, 
                         ]));
                     }
                 }
-                if all_slices {
+                let inherited_slices = differential
+                    && change.is_some()
+                    && rules["slicing"].is_null()
+                    && !display.ends_with("[x]")
+                    && diff
+                        .iter()
+                        .any(|id| id.strip_prefix(display).is_some_and(|p| p.starts_with(':')));
+                if all_slices || inherited_slices {
                     let title = format!("{}<b>{id} — All Slices</b>", anchor(display));
                     elements.push(row(&[&title, "", "", "", "Content/Rules for all slices"]));
                 }

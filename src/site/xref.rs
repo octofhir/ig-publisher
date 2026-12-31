@@ -39,8 +39,13 @@ impl Usages {
                                     url,
                                     if t["code"] == "Extension" {
                                         "Use this Extension"
+                                    } else if jobs.iter().any(|j| {
+                                        j.v["url"] == s(url).split('|').next().unwrap_or_default()
+                                            && j.v["kind"] == "complex-type"
+                                    }) {
+                                        "Use this DataType Profile"
                                     } else {
-                                        "Refer to this Profile"
+                                        "Use this Profile"
                                     },
                                 );
                             }
@@ -61,12 +66,14 @@ impl Usages {
                     }
                 }
                 "ValueSet" => {
-                    for group in
-                        rows(&v["compose"]["include"]).chain(rows(&v["compose"]["exclude"]))
+                    for (field, role) in
+                        [("include", "Included into"), ("exclude", "Excluded from")]
                     {
-                        add(&group["system"], "Code system");
-                        for url in rows(&group["valueSet"]) {
-                            add(url, "Value set")
+                        for group in rows(&v["compose"][field]) {
+                            add(&group["system"], "Code system");
+                            for url in rows(&group["valueSet"]) {
+                                add(url, role);
+                            }
                         }
                     }
                 }
@@ -87,7 +94,7 @@ impl Usages {
         }
         result.push_str("<ul>");
         for (kind, links) in groups {
-            if profile {
+            if profile || matches!(*kind, "Included into" | "Excluded from") {
                 result.push_str(&format!(
                     "<li>{kind}: {}</li>",
                     links
@@ -137,14 +144,17 @@ mod tests {
         let profile = json!({"resourceType":"StructureDefinition","url":"urn:profile","title":"A & B",
         "differential":{"element":[{"type":[{"targetProfile":["urn:profile|1.2"]}]}]}});
         let example = json!({"resourceType":"Patient","id":"p","meta":{"profile":["urn:profile|1.2"]},"note":"urn:unrelated","extension":[{"url":"urn:ext"}]});
+        let dependencies = Dependencies::new(&json!({}), Path::new("."));
         let jobs = [
             Job {
+                dependencies: &dependencies,
                 v: &profile,
                 stem: "StructureDefinition-x".into(),
                 example: false,
                 pages: vec![],
             },
             Job {
+                dependencies: &dependencies,
                 v: &example,
                 stem: "Patient-p".into(),
                 example: true,

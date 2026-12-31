@@ -42,6 +42,27 @@ pub fn expand(
             "duplicate profile {url}"
         );
     }
+    // Preserve narrowing and typed slices established by published dependencies.
+    // Always recompute local constraints, even when a stale snapshot is supplied.
+    for resource in deps {
+        let sd = &resource.data;
+        // The R4 SDC 3.0.0 QuestionnaireResponse snapshot predates
+        // versioned core bindings. Rebuild it from the R4 base.
+        if sd["resourceType"] == "StructureDefinition"
+            && !(sd["url"]
+                == "http://hl7.org/fhir/uv/sdc/StructureDefinition/sdc-questionnaireresponse"
+                && sd["version"] == "3.0.0")
+            && let Some(elements) = sd.pointer("/snapshot/element").and_then(Value::as_array)
+            && elements
+                .first()
+                .is_some_and(|e| e["id"].is_string() && e["id"] == sd["type"])
+        {
+            catalog.expanded.insert(
+                sd["url"].as_str().context("missing profile url")?.into(),
+                elements.clone(),
+            );
+        }
+    }
     for resource in project.resources.values_mut() {
         let sd = &mut resource.data;
         if sd["resourceType"] != "StructureDefinition" {
@@ -146,6 +167,18 @@ impl Catalog<'_> {
                 .is_file()
         {
             self.resolve(profile, code)?;
+        }
+        if self
+            .profiles
+            .get(url)
+            .is_some_and(|sd| sd["kind"] == "resource" && sd["type"] == code)
+            && row["mustSupport"].is_null()
+        {
+            let base = self.resolve(profile, code)?;
+            if base.first().is_some_and(|r| r["mustSupport"] == true) {
+                row["mustSupport"] = json!(true);
+            }
+            return Ok(());
         }
         if let Some(sd) = self.profiles.get(url)
             && sd["kind"] == "complex-type"
@@ -375,8 +408,78 @@ impl Catalog<'_> {
 
 // R4 allows a typed choice in the differential (e.g. valueQuantity).
 // In a snapshot the path stays value[x] and the id identifies its type slice.
+fn choice_types(header: &Value, stem: &str) -> Result<Vec<(String, Value)>> {
+    let types = header["type"].as_array().context("missing choice types")?;
+    let mut alternatives = Vec::new();
+    for ty in types {
+        let code = ty["code"].as_str().context("missing choice code")?;
+        let mut chars = code.chars();
+        let first = chars
+            .next()
+            .context("empty choice code")?
+            .to_ascii_uppercase();
+        let name = format!("{stem}{first}{}", chars.as_str());
+        alternatives.push((name, ty.clone()));
+    }
+    Ok(alternatives)
+}
+fn insert_choices(
+    rows: &mut Vec<Value>,
+    index: usize,
+    alternatives: Vec<(String, Value)>,
+) -> Result<()> {
+    let header = &rows[index];
+    let prefix = id(header)?.to_owned();
+    let mut template = header.clone();
+    template.as_object_mut().unwrap().remove("slicing");
+    template["min"] = json!(0);
+    rows.splice(
+        index + 1..index + 1,
+        alternatives.into_iter().map(|(name, ty)| {
+            let mut slice = template.clone();
+            slice["id"] = json!(format!("{prefix}:{name}"));
+            slice["sliceName"] = json!(name);
+            if !matches!(
+                ty["code"].as_str(),
+                Some(
+                    "code"
+                        | "Coding"
+                        | "CodeableConcept"
+                        | "Quantity"
+                        | "Range"
+                        | "string"
+                        | "uri"
+                        | "url"
+                        | "canonical"
+                )
+            ) {
+                slice.as_object_mut().unwrap().remove("binding");
+            }
+            slice["type"] = json!([ty]);
+            slice
+        }),
+    );
+    Ok(())
+}
+
 fn normalize_choices(rows: &mut Vec<Value>, change: &Value) -> Result<Value> {
     let mut result = change.clone();
+    // Explicit type slicing of a single-valued choice also displays the
+    // unconstrained alternatives in the Publisher snapshot.
+    if let Some(base) = id(change)?.strip_suffix("[x]")
+        && change["slicing"]["rules"] == "open"
+        && change["slicing"]["discriminator"] == json!([{"type":"type","path":"$this"}])
+        && change["type"].is_null()
+        && let Some(index) = rows.iter().position(|r| r["id"] == change["id"])
+        && rows[index]["max"] == "1"
+        && rows[index]["slicing"].is_null()
+    {
+        let alternatives = choice_types(&rows[index], base.rsplit('.').next().unwrap())?;
+        if alternatives.len() > 1 {
+            result["slicing"]["rules"] = json!("closed");
+            insert_choices(rows, index, alternatives)?;
+        }
+    }
     let mut key = String::new();
     let mut path = change["path"]
         .as_str()
@@ -409,18 +512,7 @@ fn normalize_choices(rows: &mut Vec<Value>, change: &Value) -> Result<Value> {
         );
         let header = &mut rows[index];
         let prefix = id(header)?.to_owned();
-        let types = header["type"].as_array().context("missing choice types")?;
-        let mut alternatives = Vec::new();
-        for ty in types {
-            let code = ty["code"].as_str().context("missing choice code")?;
-            let mut chars = code.chars();
-            let first = chars
-                .next()
-                .context("empty choice code")?
-                .to_ascii_uppercase();
-            let name = format!("{stem}{first}{}", chars.as_str());
-            alternatives.push((name, ty.clone()));
-        }
+        let mut alternatives = choice_types(header, &stem)?;
         let chosen = alternatives
             .iter()
             .position(|(name, _)| name == part)
@@ -445,35 +537,7 @@ fn normalize_choices(rows: &mut Vec<Value>, change: &Value) -> Result<Value> {
                 alternatives.truncate(1);
             }
             header["slicing"] = json!({"discriminator":[{"type":"type","path":"$this"}],"ordered":false,"rules":"closed"});
-            let mut template = header.clone();
-            template.as_object_mut().unwrap().remove("slicing");
-            template["min"] = json!(0);
-            rows.splice(
-                index + 1..index + 1,
-                alternatives.into_iter().map(|(name, ty)| {
-                    let mut slice = template.clone();
-                    slice["id"] = json!(format!("{prefix}:{name}"));
-                    slice["sliceName"] = json!(name);
-                    if !matches!(
-                        ty["code"].as_str(),
-                        Some(
-                            "code"
-                                | "Coding"
-                                | "CodeableConcept"
-                                | "Quantity"
-                                | "Range"
-                                | "string"
-                                | "uri"
-                                | "url"
-                                | "canonical"
-                        )
-                    ) {
-                        slice.as_object_mut().unwrap().remove("binding");
-                    }
-                    slice["type"] = json!([ty]);
-                    slice
-                }),
-            );
+            insert_choices(rows, index, alternatives)?;
         }
         key = format!("{prefix}:{part}");
         ensure!(
@@ -567,6 +631,17 @@ mod tests {
             "binding":{"strength":"example","valueSet":"urn:base"}})]
     }
 
+    #[test]
+    fn explicit_type_slicing_preserves_differential_and_builds_all_alternatives() {
+        let mut rows = choices();
+        let change = json!({"id":"Observation.component:bp.value[x]","path":"Observation.component.value[x]","slicing":{"rules":"open","discriminator":[{"type":"type","path":"$this"}]}});
+        let header = normalize_choices(&mut rows, &change).unwrap();
+        assert_eq!(change["slicing"]["rules"], "open");
+        assert_eq!(header["slicing"]["rules"], "closed");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["sliceName"], "valueQuantity");
+        assert!(rows[1].get("binding").is_none());
+    }
     #[test]
     fn typed_children_keep_their_parent_slice_and_generic_path() {
         let mut rows = choices();

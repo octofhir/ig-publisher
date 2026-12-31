@@ -292,7 +292,7 @@ pub(crate) fn packaged_guide(p: &Project) -> Result<Value> {
     Ok(guide)
 }
 
-pub fn write(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
+pub fn write(p: &Project, out: &Path, now: DateTime<Utc>, site: bool) -> Result<()> {
     let ig = &packaged_guide(p)?;
     let date = now.format("%Y%m%d%H%M%S").to_string();
     let manifest = metadata(ig, &date)?;
@@ -334,6 +334,19 @@ pub fn write(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
             archive.json(&format!("examples/{filename}"), r)?;
         } else {
             archive.json(&filename, r)?;
+            if site {
+                match kind {
+                    "StructureDefinition" => archive.bytes(
+                        &format!("xml/{stem}.sch"),
+                        crate::site::schematron(r).as_bytes(),
+                    )?,
+                    "CapabilityStatement" => archive.json(
+                        &format!("openapi/{id}.openapi.json"),
+                        &crate::site::openapi(r),
+                    )?,
+                    _ => (),
+                }
+            }
             let mut row = json!({"filename":filename});
             for c in &COLUMNS[1..] {
                 if let Some(s) = r[*c].as_str() {

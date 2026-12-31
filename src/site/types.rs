@@ -15,6 +15,8 @@ fn core(code: &str, resource: bool) -> String {
         "Extension" => "extensibility.html#Extension".into(),
         "Resource" | "Element" if !resource => return esc(code),
         "observation-vitalsigns" => "vitalsigns.html".into(),
+        "RelatedArtifact" => "metadatatypes.html#RelatedArtifact".into(),
+        "Identifier" => "datatypes.html#Identifier".into(),
         "SimpleQuantity" => "datatypes.html#SimpleQuantity".into(),
         _ if resource => format!("{}.html", code.to_ascii_lowercase()),
         _ => format!("datatypes.html#{code}"),
@@ -32,6 +34,9 @@ fn target(url: &str, jobs: &[Job], base: bool) -> String {
                 .or_else(|| j.v["name"].as_str())
                 .unwrap_or(key),
         );
+    }
+    if let Some((href, _)) = dependency(jobs, key) {
+        return anchor(&href, key.rsplit('/').next().unwrap());
     }
     if let Some(name) = key.strip_prefix(SD) {
         if name == "SimpleQuantity" {
@@ -61,9 +66,15 @@ fn target(url: &str, jobs: &[Job], base: bool) -> String {
 fn extension(url: &str, jobs: &[Job], desc: &mut String, cache: &Path) -> Option<String> {
     let key = url.split('|').next()?;
     let ext = jobs.iter().find(|j| j.v["url"] == key);
-    let dependency;
+    let definition_data;
     let (href, definition) = if let Some(j) = ext {
         (format!("{}.html", j.stem), j.v)
+    } else if let Some((href, file)) = dependency(jobs, key) {
+        definition_data = read_json(&file).ok()?;
+        if definition_data["url"] != key {
+            return None;
+        }
+        (href, &definition_data)
     } else {
         let (id, package, web) = if let Some(id) = key.strip_prefix(SD) {
             (
@@ -81,17 +92,20 @@ fn extension(url: &str, jobs: &[Job], desc: &mut String, cache: &Path) -> Option
         if !safe(id) {
             return None;
         }
-        dependency = read_json(
+        definition_data = read_json(
             &cache
                 .join(package)
                 .join("package")
                 .join(format!("StructureDefinition-{id}.json")),
         )
         .ok()?;
-        if dependency["url"] != key {
+        if definition_data["url"] != key {
             return None;
         }
-        (format!("{web}/StructureDefinition-{id}.html"), &dependency)
+        (
+            format!("{web}/StructureDefinition-{id}.html"),
+            &definition_data,
+        )
     };
     desc.push_str(&format!("<br/>URL: {}", anchor(&href, key)));
     let value =
@@ -171,6 +185,13 @@ pub(super) fn display(
         && let Some(typ) = extension(url, jobs, desc, cache)
     {
         return typ;
+    }
+    if e["base"]["path"] == "Bundle.entry.resource"
+        && e["type"][0]["profile"].is_null()
+        && let Some(code) = e["type"][0]["code"].as_str()
+        && code != "Resource"
+    {
+        return core(code, true);
     }
     rows(&e["type"])
         .map(|ty| one(ty, jobs, false))

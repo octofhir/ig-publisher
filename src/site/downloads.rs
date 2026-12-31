@@ -99,7 +99,7 @@ fn grid(v: &Value) -> Vec<Vec<String>> {
 }
 // This subset uses XPath rules present in R4 and direct unsliced cardinalities.
 // Do not treat FHIRPath expressions as XPath or generalize sliced restrictions.
-fn schematron(v: &Value) -> String {
+pub(crate) fn schematron(v: &Value) -> String {
     let mut rules = BTreeMap::<String, String>::new();
     for e in rows(&v["snapshot"]["element"]) {
         let id = s(&e["id"]);
@@ -142,7 +142,7 @@ fn schematron(v: &Value) -> String {
     }
     doc + "</sch:pattern></sch:schema>"
 }
-fn openapi(v: &Value) -> Value {
+pub(crate) fn openapi(v: &Value) -> Value {
     let mut paths = json!({});
     for resource in rows(&v["rest"]).flat_map(|r| rows(&r["resource"])) {
         let kind = s(&resource["type"]);

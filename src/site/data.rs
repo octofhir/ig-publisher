@@ -69,20 +69,56 @@ fn import(root: &Path, data: &mut Value) -> Result<()> {
     }
     Ok(())
 }
-fn group<'a>(job: &Job<'a>) -> (usize, &'a str) {
+fn group<'a>(job: &Job<'a>) -> (usize, &'a str, &'static str) {
     if job.example {
-        return (8, "Example");
+        return (11, "Example", "-ex-example");
     }
     match s(&job.v["resourceType"]) {
-        "CapabilityStatement" => (1, "CapabilityStatement"),
-        "OperationDefinition" => (2, "OperationDefinition"),
-        "SearchParameter" => (3, "SearchParameter"),
-        "StructureDefinition" if job.v["type"] == "Extension" => (5, "Extension"),
-        "StructureDefinition" => (4, "ResourceProfile"),
-        "ValueSet" => (6, "ValueSet"),
-        "CodeSystem" => (7, "CodeSystem"),
-        other => (9, other),
+        "CapabilityStatement" => (1, "CapabilityStatement", "-dyn-capabilitystatement"),
+        "OperationDefinition" => (2, "OperationDefinition", "-dyn-operationdefinition"),
+        "SearchParameter" => (3, "SearchParameter", "-dyn-searchparameter"),
+        "StructureDefinition" if job.v["abstract"] == true => {
+            (4, "AbstractProfile", "-str-abstractprofile")
+        }
+        "StructureDefinition" if job.v["type"] == "Extension" => (7, "Extension", "-str-extension"),
+        "StructureDefinition" if job.v["kind"] == "complex-type" => {
+            (6, "DataType", "-str-datatype")
+        }
+        "StructureDefinition" => (5, "ResourceProfile", "-str-profile"),
+        "ValueSet" => (8, "ValueSet", "-term-valueset"),
+        "CodeSystem" => (9, "CodeSystem", "-term-codesystem"),
+        "ConceptMap" => (10, "ConceptMap", "-map-conceptmap"),
+        other => (12, other, ""),
     }
+}
+
+// The HL7 artifacts table emits consecutive numeric anchors, skipping empty groups.
+pub(super) fn menu(mut xml: String, data: &Value) -> String {
+    let mut last = None;
+    for row in rows(&data["artifactsTable"]) {
+        let pos = &row["groupingPos"];
+        if last == Some(pos) {
+            continue;
+        }
+        last = Some(pos);
+        let name = s(&row["groupingName"]);
+        let label = s(&data["stringsArtifacts"]["en"][format!("{name}Name")]);
+        let slug = label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_lowercase();
+        if !slug.is_empty() {
+            for quote in ['\'', '"'] {
+                xml = xml.replace(
+                    &format!("href={quote}artifacts.html#{slug}{quote}"),
+                    &format!("href={quote}artifacts.html#{pos}{quote}"),
+                );
+            }
+        }
+    }
+    xml
 }
 pub(super) fn context(
     p: &Project,
@@ -101,8 +137,7 @@ pub(super) fn context(
         d[name] = read_json(&cache.join(BASE).join(format!("translations/{name}.json")))?;
     }
     let mut info = json!({"shownav":"N","releaselabel":"","excludejson":"N","excludexml":"N","excludettl":"N","excludemap":"N","oldartifacts":"N","openehr":"N","fmm-definition":"http://hl7.org/fhir/versions.html#maturity"});
-    for param in rows(&ig["definition"]["parameter"]) {
-        let code = s(&param["code"]);
+    for (code, value) in parameters(ig) {
         if matches!(
             code,
             "copyrightyear"
@@ -115,7 +150,7 @@ pub(super) fn context(
                 | "excludettl"
                 | "excludemap"
         ) {
-            info[code.replace('-', "")] = param["value"].clone();
+            info[code.replace('-', "")] = json!(value);
         }
     }
     let canonical = s(&ig["url"])
@@ -125,6 +160,19 @@ pub(super) fn context(
     d["fhir"] = json!({"ig":ig,"canonical":canonical,"igId":ig["id"],"igVer":ig["version"],"packageId":ig["packageId"],"version":"4.0.1","path":"http://hl7.org/fhir/R4/","genDate":now.to_rfc2822(),"releaseLabellang":{"en":info["releaselabel"]}});
     d["fhir"]["ig"]["titlelang"] = json!({"en":ig["title"]});
     for dep in rows(&ig["dependsOn"]) {
+        let key = s(&dep["packageId"]).replace(['.', '-'], "");
+        let id = s(&dep["packageId"]);
+        let version = s(&dep["version"]);
+        if crate::package::token(id) && crate::package::token(version) {
+            let meta = read_json(&cache.join(format!("{id}#{version}/package/package.json"))).ok();
+            if let Some(url) = meta
+                .as_ref()
+                .and_then(|m| m["url"].as_str())
+                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+            {
+                d["fhir"]["ver"][key] = json!(url.trim_end_matches('/'));
+            }
+        }
         let name = s(&dep["packageId"]).replace(['.', '-'], "_");
         if let Some((url, _)) = s(&dep["uri"]).split_once("/ImplementationGuide/") {
             d["fhir"][name] = json!(url);
@@ -232,10 +280,21 @@ pub(super) fn context(
         }
     }
     sorted.sort_by_cached_key(|(g, t, ..)| (*g, t.to_lowercase()));
-    for (i, ((pos, group), title, key, path, job)) in sorted.into_iter().enumerate() {
+    let mut previous = None;
+    let mut pos = 0;
+    for (i, ((_, group, gid), title, key, path, job)) in sorted.into_iter().enumerate() {
+        if previous != Some(group) {
+            pos += 1;
+            previous = Some(group);
+        }
+        let gid = if gid.is_empty() {
+            format!("-dyn-{}", group.to_lowercase())
+        } else {
+            gid.to_owned()
+        };
         let label = format!("{prefix}.{}", i + 1);
         let kind = s(&job.v["resourceType"]);
-        artifacts.push(json!({"groupingPos":pos,"groupingName":group,"groupingId":format!("-dyn-{}",group.to_lowercase()),"type":kind,"url":path,"id":job.v["id"],"ref":key,"title":{"src":title}}));
+        artifacts.push(json!({"groupingPos":pos,"groupingName":group,"groupingId":gid,"type":kind,"url":path,"id":job.v["id"],"ref":key,"title":{"src":title}}));
         toc.push_str(&format!(
             "<li><a href=\"{path}\">{label} {}</a></li>",
             esc(title)
@@ -270,7 +329,10 @@ pub(super) fn context(
                 for tag in ["intro", "notes"] {
                     for ext in ["md", "xml"] {
                         let file = format!("{}-{tag}.{ext}", job.stem);
-                        if root.join("input/intro-notes").join(&file).is_file() {
+                        if ["input/intro-notes", "input/pagecontent"]
+                            .iter()
+                            .any(|dir| root.join(dir).join(&file).is_file())
+                        {
                             entry[tag] = json!(file);
                             entry[format!("{tag}-type")] = json!(ext);
                         }
@@ -284,4 +346,18 @@ pub(super) fn context(
     toc.push_str("</ul>");
     let parts = BTreeMap::from([("en/toc.xml".into(), toc)]);
     Ok((json!({"data":d}), parts, list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn menu_maps_translated_category_to_present_anchor() {
+        let data = json!({"stringsArtifacts":{"en":{"ConceptMapName":"Terminology: Concept Maps"}},"artifactsTable":[{"groupingPos":2,"groupingName":"ConceptMap"}]});
+        let xml = r#"<a href="artifacts.html#terminology-concept-maps">Maps</a><a href="artifacts.html#other">Other</a>"#;
+        assert_eq!(
+            menu(xml.into(), &data),
+            xml.replace("terminology-concept-maps", "2")
+        );
+    }
 }

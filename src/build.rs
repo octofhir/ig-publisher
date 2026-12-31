@@ -129,7 +129,7 @@ async fn generate(
     crate::publication::jira(&mut p, root)?;
     p.report.issues.sort();
     crate::site::profile_narratives(&mut p, cache, &generated);
-    package::write(&p, out, now)?;
+    package::write(&p, out, now, site)?;
     let suppressed = crate::messages::suppress(&mut p, root)?;
     if site {
         p.report.scope = "R4 JSON resources, HL7 site via Maki (offline, no external TX)";

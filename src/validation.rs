@@ -37,7 +37,7 @@ pub(crate) fn load_dependencies(
                 "expected exact packageId and version for {dep}"
             );
             if dep != "hl7.fhir.r4.core#4.0.1" {
-                queue.push_back((cache.join(dep).join("package"), Some(dep)));
+                queue.push_back((cache.join(dep).join("package"), Some(dep.clone())));
             }
         }
         let directory = cache.join(&extensions).join("package");
@@ -47,11 +47,12 @@ pub(crate) fn load_dependencies(
                 .iter()
                 .any(|d| d.starts_with("hl7.fhir.uv.extensions.r4#"))
         {
-            queue.push_back((directory, Some(&extensions)));
+            queue.push_back((directory, Some(extensions.clone())));
         }
     }
-    for (dir, expected) in queue {
-        if expected.is_some_and(|dep| loaded.contains(dep)) {
+    let mut selected = BTreeSet::new();
+    while let Some((dir, expected)) = queue.pop_front() {
+        if expected.as_ref().is_some_and(|dep| loaded.contains(dep)) {
             continue;
         }
         let dir = dir
@@ -73,8 +74,8 @@ pub(crate) fn load_dependencies(
                 .as_str()
                 .context("missing package version")?
         );
-        if let Some(dep) = expected {
-            ensure!(*dep == id, "cache entry {dep} contains {id}");
+        if let Some(ref dep) = expected {
+            ensure!(dep == &id, "cache entry {dep} contains {id}");
         }
         ensure!(loaded.insert(id.clone()), "duplicate dependency {id}");
         if let Some(versions) = manifest["fhirVersions"].as_array() {
@@ -83,8 +84,39 @@ pub(crate) fn load_dependencies(
                 "{id} does not declare FHIR R4 4.0.1"
             );
         }
+        // Breadth first. Explicit package directories and all direct dependencies
+        // precede transitives. Never fetch packages while following manifests.
+        let name = manifest["name"].as_str().unwrap();
+        let transitive = expected.is_some() && !required.contains(&id) && id != extensions;
+        // Example packages may contain copies of core conformance resources.
+        if transitive && manifest["type"] == "fhir.examples" {
+            continue;
+        }
+        if !selected.insert(name.to_owned()) && transitive {
+            continue;
+        }
+        if let (Some(cache), Some(deps)) = (cache, manifest["dependencies"].as_object()) {
+            for (name, version) in deps {
+                let Some(version) = version.as_str() else {
+                    continue;
+                };
+                if selected.contains(name)
+                    || name == "hl7.fhir.r4.core"
+                    || !crate::package::token(name)
+                    || !crate::package::token(version)
+                    || matches!(version, "current" | "dev" | "latest")
+                {
+                    continue;
+                }
+                let dep = format!("{name}#{version}");
+                let path = cache.join(&dep).join("package");
+                if path.join("package.json").is_file() {
+                    queue.push_back((path, Some(dep)))
+                }
+            }
+        }
         // Most package resources are unrelated to the guide. Read a v2 index
-        // first, then follow canonical references across all direct packages.
+        // first, then follow canonical references across reachable packages.
         let index_path = dir.join(".index.json");
         if index_path.try_exists()? {
             ensure!(
@@ -101,6 +133,15 @@ pub(crate) fn load_dependencies(
                         continue;
                     }
                     let url = row["url"].as_str().context("missing indexed canonical")?;
+                    // Only import inherited schemas from transitives. The terminology
+                    // catalog resolves system versions independently of the profile graph.
+                    if transitive
+                        && (row["resourceType"] != "StructureDefinition"
+                            || indexed.contains_key(url)
+                            || defs.iter().any(|r: &Resource| r.data["url"] == url))
+                    {
+                        continue;
+                    }
                     if id == extensions
                         && !required.contains(&id)
                         && (row["type"] != "Extension"
@@ -142,6 +183,13 @@ pub(crate) fn load_dependencies(
                 data["resourceType"].as_str(),
                 Some("StructureDefinition" | "ValueSet" | "CodeSystem")
             ) {
+                if transitive
+                    && (data["resourceType"] != "StructureDefinition"
+                        || indexed.contains_key(data["url"].as_str().unwrap_or_default())
+                        || defs.iter().any(|r| r.data["url"] == data["url"]))
+                {
+                    continue;
+                }
                 defs.push(Resource {
                     file: format!("{id}/{name}"),
                     data,
@@ -231,7 +279,7 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
             format!("{}|4.0.1", schema.url),
         ] {
             provider.add_schema(key.clone(), shared.clone());
-            types.insert(key, name.clone());
+            types.insert(key, schema.type_name.clone());
         }
     }
     let mut interfaces = octofhir_fhirschema::StructureInterfaces::default();
@@ -484,5 +532,44 @@ pub(crate) fn publication_checks(project: &mut Project) {
                 message: message.into(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn cached_bases_follow_cycles_once_and_respect_direct_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut project = Project::load(Path::new("fixtures/r4")).unwrap();
+        project.report.dependencies = vec!["test.child#1".into(), "test.explicit#2".into()];
+        for (name, version, deps) in [
+            (
+                "test.child",
+                "1",
+                json!({"test.explicit":"1","test.parent":"1"}),
+            ),
+            ("test.explicit", "1", json!({})),
+            ("test.explicit", "2", json!({})),
+            ("test.parent", "1", json!({"test.child":"1"})),
+        ] {
+            let folder = tmp.path().join(format!("{name}#{version}/package"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("package.json"),
+                json!({"name":name,"version":version,"dependencies":deps}).to_string(),
+            )
+            .unwrap();
+            fs::write(folder.join("profile.json"),json!({"resourceType":"StructureDefinition","url":format!("urn:{name}"),"version":version}).to_string()).unwrap();
+        }
+        let result = load_dependencies(&[], &project, Some(tmp.path())).unwrap();
+        assert_eq!(result.len(), 3);
+        assert!(result.iter().any(|r| r.file.starts_with("test.parent#1/")));
+        assert!(
+            !result
+                .iter()
+                .any(|r| r.file.starts_with("test.explicit#1/"))
+        );
     }
 }

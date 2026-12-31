@@ -115,7 +115,11 @@ pub(super) fn view<'a>(sd: &'a Value, scope: &str) -> View<'a> {
                     let sliced = e["slicing"].is_object()
                         && !path.ends_with(".extension")
                         && !path.ends_with(".modifierExtension");
-                    let constrained = e["min"] != 0
+                    let constrained = (e["binding"]["strength"] == "extensible"
+                        && e["binding"]["valueSet"].as_str().is_some_and(|v| {
+                            v.starts_with("http://hl7.org/fhir/ValueSet/") && !v.contains('|')
+                        }))
+                        || e["min"] != 0
                         || e["min"] != e["base"]["min"]
                         || e["max"] != e["base"]["max"]
                         || rows(&e["condition"]).count() > 1

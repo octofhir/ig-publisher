@@ -11,6 +11,7 @@ use std::{
 };
 mod data;
 mod downloads;
+pub(crate) use downloads::{openapi, schematron};
 mod expansion;
 mod files;
 mod formats;
@@ -41,31 +42,74 @@ fn esc(s: &str) -> String {
 fn rows(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
+// R4 packages can encode publisher-specific flags as ig-parameter extensions.
+fn parameters(ig: &Value) -> impl Iterator<Item = (&str, &str)> {
+    let definition = &ig["definition"];
+    let extra = rows(&definition["extension"])
+        .filter(|e| e["url"] == "http://hl7.org/fhir/tools/StructureDefinition/ig-parameter")
+        .filter_map(|e| {
+            let get = |key: &str| {
+                rows(&e["extension"])
+                    .find(|x| x["url"] == key)
+                    .and_then(|x| x["valueString"].as_str())
+            };
+            Some((get("code")?, get("value")?))
+        });
+    extra.chain(rows(&definition["parameter"]).map(|v| (s(&v["code"]), s(&v["value"]))))
+}
 fn clean(src: &str) -> String {
     let t = src.replace("\r\n", "\n");
     t.strip_prefix("---\n---\n").unwrap_or(&t).into()
 }
-fn load(root: &Path, cache: &Path, out: &Path) -> Result<(Templates, Parts, Value)> {
+fn load(
+    root: &Path,
+    cache: &Path,
+    out: &Path,
+    template: &str,
+    data: &Value,
+) -> Result<(Templates, Parts)> {
     let mut includes = Parts::new();
     let mut layouts = Parts::new();
     let mut templates = Templates::default();
     let mut base = None;
-    for id in CHAIN {
-        let dir = cache.join(id);
-        let meta = read_json(&dir.join("package/package.json"))
-            .with_context(|| format!("install {id} for site generation"))?;
-        let (name, version) = id.split_once('#').unwrap();
+    let mut chain = CHAIN
+        .into_iter()
+        .map(|id| (cache.join(id), Some(id)))
+        .collect::<Vec<_>>();
+    if let Some(local) = template.strip_prefix('#') {
+        ensure!(safe(local), "invalid local template directory");
+        let dir = root.join(local);
         ensure!(
-            meta["name"] == name && meta["version"] == version && meta["type"] == "fhir.template",
-            "invalid template {id}"
+            dir.canonicalize()?.starts_with(root)
+                && dir
+                    .join("package/package.json")
+                    .canonicalize()?
+                    .starts_with(root),
+            "local template outside project"
         );
-        if let Some((parent, v)) = base {
+        chain.push((dir, None));
+    }
+    for (dir, id) in chain {
+        let meta = read_json(&dir.join("package/package.json"))
+            .with_context(|| format!("reading template {}", dir.display()))?;
+        ensure!(meta["type"] == "fhir.template", "invalid template metadata");
+        if let Some((parent, version)) = base {
+            let pinned = &meta["dependencies"][parent];
             ensure!(
-                meta["base"] == parent && meta["dependencies"][parent] == v,
-                "unexpected template parent in {id}"
+                meta["base"] == parent
+                    && (pinned == version || id.is_none() && pinned == "current"),
+                "unexpected template parent in {}",
+                dir.display()
             );
         }
-        base = Some((name, version));
+        if let Some(id) = id {
+            let (name, version) = id.split_once('#').unwrap();
+            ensure!(
+                meta["name"] == name && meta["version"] == version,
+                "invalid template {id}"
+            );
+            base = Some((name, version));
+        }
         for folder in ["includes", "layouts", "content"] {
             let src = dir.join(folder);
             for path in files::tree(&src)? {
@@ -146,11 +190,14 @@ fn load(root: &Path, cache: &Path, out: &Path) -> Result<(Templates, Parts, Valu
             }
             if !matches!(
                 path.extension().and_then(|e| e.to_str()),
-                Some("html" | "md" | "xml" | "xhtml" | "txt")
+                Some("html" | "md" | "xml" | "xhtml" | "txt" | "svg")
             ) {
                 continue;
             }
-            let source = clean(&fs::read_to_string(file)?);
+            let mut source = clean(&fs::read_to_string(file)?);
+            if name == "menu.xml" {
+                source = data::menu(source, data);
+            }
             templates.add(&name, &source)?;
             templates.add(&format!("en/{name}"), &source)?;
         }
@@ -161,8 +208,7 @@ fn load(root: &Path, cache: &Path, out: &Path) -> Result<(Templates, Parts, Valu
     {
         templates.add("en/menu.xml",r#"<ul class="nav navbar-nav"><li><a href="index.html">Home</a></li><li><a href="artifacts.html">Artifacts</a></li></ul>"#)?;
     }
-    let config = read_json(&cache.join(BASE).join("config.json"))?;
-    Ok((templates, layouts, config))
+    Ok((templates, layouts))
 }
 fn substitute(src: &str, v: &Value, fmt: &str) -> String {
     src.replace("{{[name]}}", &format!("{}-{fmt}-html", s(&v["id"])))
@@ -260,11 +306,11 @@ pub(super) fn render(
         matches!(
             p.report.template.as_str(),
             "hl7.fhir.template#2.2.0" | "hl7.fhir.template#current"
-        ),
+        ) || p.report.template.starts_with('#'),
         "site requires hl7.fhir.template#2.2.0"
     );
     fs::create_dir_all(out.join("en"))?;
-    let (mut templates, layouts, config) = load(root, cache, out)?;
+    let config = read_json(&cache.join(BASE).join("config.json"))?;
     let (names, expanded) = inspection::prepare(p, root, cache, now)?;
     let guide = crate::package::packaged_guide(p)?;
     let mut records = vec![(&guide, false)];
@@ -275,6 +321,7 @@ pub(super) fn render(
                 || r.file.contains("/examples/"),
         ));
     }
+    let dependencies = Dependencies::new(&p.guide, cache);
     let mut jobs = Vec::new();
     for (v, example) in &records {
         let stem = format!("{}-{}", s(&v["resourceType"]), s(&v["id"]));
@@ -283,6 +330,7 @@ pub(super) fn render(
             "invalid resource basename"
         );
         jobs.push(Job {
+            dependencies: &dependencies,
             stem,
             v,
             example: *example,
@@ -290,6 +338,7 @@ pub(super) fn render(
         });
     }
     let (site, mut parts, chapters) = data::context(p, &jobs, root, cache, now)?;
+    let (mut templates, layouts) = load(root, cache, out, &p.report.template, &site["data"])?;
     fragments::guide(&jobs, &mut parts, &p.guide);
     let mut model = formats::Model::new(cache);
     expansion::write(
@@ -397,7 +446,54 @@ pub(super) fn render(
     }
     links::audit(out, p, root, &names)
 }
+struct Dependencies {
+    inherited: bool,
+    sites: Vec<(String, String, PathBuf)>,
+}
+impl Dependencies {
+    fn new(ig: &Value, cache: &Path) -> Self {
+        let sites = rows(&ig["dependsOn"])
+            .filter_map(|dep| {
+                let name = s(&dep["packageId"]);
+                let version = s(&dep["version"]);
+                if !crate::package::token(name) || !crate::package::token(version) {
+                    return None;
+                }
+                let dir = cache.join(format!("{name}#{version}/package"));
+                let meta = read_json(&dir.join("package.json")).ok()?;
+                let url = meta["url"].as_str()?.trim_end_matches('/');
+                let base = meta["canonical"].as_str()?.trim_end_matches('/');
+                (meta["name"] == name
+                    && meta["version"] == version
+                    && (url.starts_with("https://") || url.starts_with("http://")))
+                .then(|| (format!("{base}/"), url.to_owned(), dir))
+            })
+            .collect();
+        Self {
+            inherited: !parameters(ig)
+                .any(|(k, v)| k == "show-inherited-invariants" && v == "false"),
+            sites,
+        }
+    }
+}
+fn dependency(jobs: &[Job], key: &str) -> Option<(String, PathBuf)> {
+    jobs.first()?
+        .dependencies
+        .sites
+        .iter()
+        .find_map(|(prefix, web, dir)| {
+            let (kind, id) = key.strip_prefix(prefix)?.split_once('/')?;
+            if !matches!(kind, "StructureDefinition" | "ValueSet" | "CodeSystem") || !safe(id) {
+                return None;
+            }
+            let file = dir.join(format!("{kind}-{id}.json"));
+            file.is_file()
+                .then(|| (format!("{web}/{kind}-{id}.html"), file))
+        })
+}
+
 struct Job<'a> {
+    dependencies: &'a Dependencies,
     stem: String,
     v: &'a Value,
     example: bool,
@@ -406,6 +502,7 @@ struct Job<'a> {
 
 /// Use the same differential hierarchy for package XHTML and site views.
 pub(crate) fn profile_narratives(p: &mut Project, cache: &Path, generated: &BTreeSet<String>) {
+    let dependencies = Dependencies::new(&p.guide, cache);
     let jobs = p
         .resources
         .values()
@@ -413,6 +510,7 @@ pub(crate) fn profile_narratives(p: &mut Project, cache: &Path, generated: &BTre
             let v = &r.data;
             let stem = format!("{}-{}", s(&v["resourceType"]), s(&v["id"]));
             safe(&stem).then_some(Job {
+                dependencies: &dependencies,
                 stem,
                 v,
                 example: false,

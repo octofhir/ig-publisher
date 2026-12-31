@@ -26,7 +26,7 @@ def clean(body):
     return " ".join(html.unescape(TAG.sub(" ", body)).split())
 
 
-def inspect(site):
+def inspect(site,expected_artifacts=392):
     paths = {f.relative_to(site).as_posix() for f in site.rglob("*") if f.is_file()}
     pages = {
         f
@@ -96,7 +96,7 @@ def inspect(site):
         resources[f.name] = r
     data = (site / "en/assets/js/artifacts-table-data.js").read_text().split("=", 1)[1]
     artifacts = json.loads(data.strip().rstrip(";"))["en"]["rows"]
-    require(len(artifacts) == 392, "Unexpected artifact count")
+    require(len(artifacts) == expected_artifacts, "Unexpected artifact count")
     require(
         all("en/" + row["u"] in pages for row in artifacts), "Artifact target missing"
     )
