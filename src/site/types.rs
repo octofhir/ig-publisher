@@ -108,12 +108,12 @@ fn extension(url: &str, jobs: &[Job], desc: &mut String, cache: &Path) -> Option
     }
     Some(
         rows(&value["type"])
-            .map(|ty| one(ty, jobs))
+            .map(|ty| one(ty, jobs, false))
             .collect::<Vec<_>>()
             .join(" | "),
     )
 }
-pub(super) fn one(ty: &Value, jobs: &[Job]) -> String {
+pub(super) fn one(ty: &Value, jobs: &[Job], choice: bool) -> String {
     let code = rows(&ty["extension"])
         .find(|x| s(&x["url"]).ends_with("/structuredefinition-fhir-type"))
         .and_then(|x| x["valueUrl"].as_str())
@@ -121,7 +121,12 @@ pub(super) fn one(ty: &Value, jobs: &[Job]) -> String {
     let profiles = rows(&ty["profile"])
         .map(|p| target(s(p), jobs, false))
         .collect::<Vec<_>>();
-    let mut t = if profiles.is_empty() {
+    // Choice children identify the concrete type as well as its constraint.
+    let mut t = if choice && code == "Reference" {
+        anchor(&format!("{R4}/references.html#Reference"), code)
+    } else if choice && !profiles.is_empty() {
+        format!("{} ({})", core(code, false), profiles.join(" | "))
+    } else if profiles.is_empty() {
         core(code, false)
     } else {
         profiles.join(" | ")
@@ -168,7 +173,7 @@ pub(super) fn display(
         return typ;
     }
     rows(&e["type"])
-        .map(|ty| one(ty, jobs))
+        .map(|ty| one(ty, jobs, false))
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -179,9 +184,16 @@ mod tests {
     #[test]
     fn use_fhir_primitive_and_target_profiles() {
         let id = json!({"code":"http://hl7.org/fhirpath/System.String","extension":[{"url":"http://hl7.org/fhir/StructureDefinition/structuredefinition-fhir-type","valueUrl":"id"}]});
-        assert!(one(&id, &[]).contains("datatypes.html#id"));
+        assert!(one(&id, &[], false).contains("datatypes.html#id"));
         let reference = json!({"code":"Reference","targetProfile":["http://hl7.org/fhir/StructureDefinition/Practitioner|4.0.1"]});
-        let html = one(&reference, &[]);
+        assert!(one(&reference, &[], true).contains("references.html#Reference"));
+        let quantity = json!({"code":"Quantity","profile":["http://hl7.org/fhir/StructureDefinition/SimpleQuantity|4.0.1"]});
+        let choice = one(&quantity, &[], true);
+        assert!(
+            choice.contains("datatypes.html#Quantity")
+                && choice.contains("datatypes.html#SimpleQuantity")
+        );
+        let html = one(&reference, &[], false);
         assert!(html.contains("references.html") && html.contains("practitioner.html"));
     }
 }

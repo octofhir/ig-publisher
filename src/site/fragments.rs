@@ -354,7 +354,7 @@ pub(super) fn profile(job: &Job, jobs: &[Job], parts: &mut Parts, cache: &Path, 
                             &format!("<span class=\"choice\">{choice}</span>"),
                             "",
                             "",
-                            &types::one(ty, jobs),
+                            &types::one(ty, jobs, true),
                             "",
                         ]));
                     }

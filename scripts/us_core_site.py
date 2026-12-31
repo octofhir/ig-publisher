@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from reference import require
 from us_core_render import compare as compare_rendering
+from us_core_semantics import compare as compare_semantics
 
 LINK = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 ANCHOR = re.compile(r"""\s(?:id|name)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
@@ -258,6 +259,7 @@ def compare(java, native):
     qa["java_only_link_check"] = residual
     return {
         "rendering": rendering,
+        "semantics": compare_semantics(java, native),
         "navigation": navigation,
         "snapshot_field_changes": dict(sorted(snapshot_changes.items())),
         "profiles": profiles,
@@ -309,4 +311,20 @@ if __name__ == "__main__":
     require(
         not qa["native_only"] and not qa["java_only_link_check"]["unexplained"],
         "Unexplained site diagnostics",
+    )
+
+    semantics = result["semantics"]
+    for key in ["types", "choices", "slicing"]:
+        require(
+            not semantics[key]["differences"], f"Different {key} in rendered profiles"
+        )
+    for key in ["narratives", "xref", "valid_terminology"]:
+        require(not semantics[key]["java_only"], f"Missing {key} links")
+    require(
+        not semantics["invalid_xhtml"]["native"],
+        "Native narrative XHTML could not be parsed",
+    )
+    require(
+        not semantics["unresolved"]["native"],
+        "Native narrative contains an unresolved relative link",
     )
