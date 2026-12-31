@@ -7,11 +7,12 @@ mod package;
 mod project;
 mod publication;
 mod qa;
+mod site;
 mod snapshot;
 mod terminology;
 mod validation;
 
-pub use build::build;
+pub use build::{build, build_with_site};
 
 use anyhow::{Result, ensure};
 use serde::Serialize;

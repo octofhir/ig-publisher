@@ -1,0 +1,382 @@
+//! Pinned R4 site generation. Read declarative templates, never their Ant scripts.
+use crate::project::{Declaration, Project, read_json};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
+use maki_site::Templates;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+mod data;
+mod downloads;
+mod files;
+mod formats;
+mod fragments;
+mod links;
+pub(crate) use files::{archive_site, publish, remove_previous};
+type Parts = BTreeMap<String, String>;
+const BASE: &str = "fhir2.base.template#1.1.1";
+const CHAIN: [&str; 3] = [BASE, "hl7.base.template#2.2.0", "hl7.fhir.template#2.2.0"];
+const FORMATS: [&str; 3] = ["xml", "json", "ttl"];
+fn safe(name: &str) -> bool {
+    !name.starts_with('.')
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn esc(s: &str) -> String {
+    html_escape::encode_double_quoted_attribute(s).into_owned()
+}
+fn rows(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+fn clean(src: &str) -> String {
+    let t = src.replace("\r\n", "\n");
+    t.strip_prefix("---\n---\n").unwrap_or(&t).into()
+}
+fn load(root: &Path, cache: &Path, out: &Path) -> Result<(Templates, Parts, Value)> {
+    let mut includes = Parts::new();
+    let mut layouts = Parts::new();
+    let mut templates = Templates::default();
+    let mut base = None;
+    for id in CHAIN {
+        let dir = cache.join(id);
+        let meta = read_json(&dir.join("package/package.json"))
+            .with_context(|| format!("install {id} for site generation"))?;
+        let (name, version) = id.split_once('#').unwrap();
+        ensure!(
+            meta["name"] == name && meta["version"] == version && meta["type"] == "fhir.template",
+            "invalid template {id}"
+        );
+        if let Some((parent, v)) = base {
+            ensure!(
+                meta["base"] == parent && meta["dependencies"][parent] == v,
+                "unexpected template parent in {id}"
+            );
+        }
+        base = Some((name, version));
+        for folder in ["includes", "layouts", "content"] {
+            let src = dir.join(folder);
+            for path in files::tree(&src)? {
+                let name = path.to_str().context("template path")?.replace('\\', "/");
+                if path
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().starts_with("."))
+                {
+                    continue;
+                }
+                let file = src.join(&path);
+                if folder == "content" {
+                    if matches!(
+                        name.as_str(),
+                        "searchform.html" | "assets/js/artifacts-table-data.js"
+                    ) {
+                        templates.add(&name, &clean(&fs::read_to_string(file)?))?;
+                    } else {
+                        files::dual(out, &path, &fs::read(file)?)?;
+                    }
+                } else {
+                    let target = if folder == "includes" {
+                        &mut includes
+                    } else {
+                        &mut layouts
+                    };
+                    let text = clean(&fs::read_to_string(file)?);
+                    if let Some(key) = name.strip_prefix("_append.") {
+                        target.entry(key.into()).or_default().push_str(&text)
+                    } else {
+                        target.insert(name, text);
+                    }
+                }
+            }
+        }
+    }
+    for (name, text) in includes {
+        if name == "artifacts.xml" {
+            templates.add("en/artifacts.xml", &text)?;
+        }
+        templates.add(&name, &text)?;
+    }
+    let pubpack = cache.join("hl7.fhir.pubpack#0.2.14/package/other");
+    for path in files::tree(&pubpack)? {
+        if matches!(
+            path.extension().and_then(|n| n.to_str()),
+            Some("css" | "js" | "gif" | "png" | "svg" | "jpg" | "woff" | "ttf" | "eot" | "ico")
+        ) {
+            files::dual(out, &path, &fs::read(pubpack.join(&path))?)?;
+        }
+    }
+    for folder in [
+        "input/images",
+        "input/pagecontent",
+        "input/intro-notes",
+        "fsh-generated/includes",
+        "input/includes",
+    ] {
+        let src = root.join(folder);
+        ensure!(
+            !src.exists() || src.canonicalize()?.starts_with(root),
+            "outside project {folder}"
+        );
+        for path in files::tree(&src)? {
+            let name = path.to_str().context("input path")?.replace('\\', "/");
+            if path
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with("."))
+            {
+                continue;
+            }
+            let file = src.join(&path);
+            if folder == "input/images" {
+                if !name.starts_with('.') {
+                    files::dual(out, &path, &fs::read(file)?)?;
+                }
+                continue;
+            }
+            if !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("html" | "md" | "xml" | "xhtml" | "txt")
+            ) {
+                continue;
+            }
+            let source = clean(&fs::read_to_string(file)?);
+            templates.add(&name, &source)?;
+            templates.add(&format!("en/{name}"), &source)?;
+        }
+    }
+    if !["input/includes", "fsh-generated/includes"]
+        .iter()
+        .any(|dir| root.join(dir).join("menu.xml").exists())
+    {
+        templates.add("en/menu.xml",r#"<ul class="nav navbar-nav"><li><a href="index.html">Home</a></li><li><a href="artifacts.html">Artifacts</a></li></ul>"#)?;
+    }
+    let config = read_json(&cache.join(BASE).join("config.json"))?;
+    Ok((templates, layouts, config))
+}
+fn substitute(src: &str, v: &Value, fmt: &str) -> String {
+    src.replace("{{[name]}}", &format!("{}-{fmt}-html", s(&v["id"])))
+        .replace("{{[type]}}", s(&v["resourceType"]))
+        .replace("{{[id]}}", s(&v["id"]))
+        .replace("{{[lang]}}", "en")
+        .replace("{{[langsuffix]}}", "-en")
+        .replace("{{[fmt]}}", fmt)
+}
+struct Page {
+    file: String,
+    layout: String,
+    fmt: String,
+}
+fn pages(v: &Value, defaults: &Value, example: bool) -> Result<Vec<Page>> {
+    let kind = s(&v["resourceType"]);
+    let key = match kind {
+        "ImplementationGuide" => "ImplementationGuide:base",
+        "StructureDefinition" if v["type"] == "Extension" => "StructureDefinition:extension",
+        _ if example && defaults[kind].is_null() => "example",
+        _ => kind,
+    };
+    let field = |k: &str| {
+        defaults[key]
+            .get(k)
+            .unwrap_or(&defaults["Any"][k])
+            .as_str()
+            .unwrap_or_default()
+    };
+    let mut pages = Vec::new();
+    for name in [
+        "base",
+        "defns",
+        "mappings",
+        "testing",
+        "examples",
+        "format",
+        "change-history",
+        "profile-history",
+    ] {
+        let layout = field(&format!("template-{name}"));
+        if layout.is_empty() {
+            continue;
+        }
+        let layout = layout
+            .strip_prefix("template/layouts/")
+            .context("unsupported template layout")?;
+        for fmt in if name == "format" {
+            &FORMATS[..]
+        } else {
+            &[""][..]
+        } {
+            let file = substitute(field(name), v, fmt);
+            ensure!(
+                safe(&file) && file.ends_with(".html"),
+                "invalid layout destination {file}"
+            );
+            pages.push(Page {
+                file,
+                layout: layout.into(),
+                fmt: fmt.to_string(),
+            });
+        }
+    }
+    Ok(pages)
+}
+fn output(
+    t: &Templates,
+    template: &str,
+    name: &str,
+    site: &Value,
+    parts: &Parts,
+) -> Result<String> {
+    let page = json!({"name":name,"path":format!("en/{name}")});
+    let ig = &site["data"]["fhir"]["ig"];
+    let banner = format!(
+        "{} - Local development build (v{}) generated by igpub and Maki.",
+        esc(s(&ig["title"])),
+        esc(s(&ig["version"]))
+    );
+    let html = t
+        .render(template, site, &page, parts)
+        .with_context(|| format!("rendering {name}"))?;
+    Ok(html.replace("Publish Box goes here", &banner))
+}
+
+pub(super) fn render(
+    p: &Project,
+    root: &Path,
+    cache: &Path,
+    out: &Path,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    ensure!(
+        matches!(
+            p.report.template.as_str(),
+            "hl7.fhir.template#2.2.0" | "hl7.fhir.template#current"
+        ),
+        "site requires hl7.fhir.template#2.2.0"
+    );
+    fs::create_dir_all(out.join("en"))?;
+    let (mut templates, layouts, config) = load(root, cache, out)?;
+    let guide = crate::package::packaged_guide(p)?;
+    let mut records = vec![(&guide, false)];
+    for (key, r) in &p.resources {
+        records.push((
+            &r.data,
+            matches!(p.declared.get(key), Some(Declaration::Example(_)))
+                || r.file.contains("/examples/"),
+        ));
+    }
+    let mut jobs = Vec::new();
+    for (v, example) in &records {
+        let stem = format!("{}-{}", s(&v["resourceType"]), s(&v["id"]));
+        ensure!(
+            safe(&stem) && safe(s(&v["id"])),
+            "invalid resource basename"
+        );
+        jobs.push(Job {
+            stem,
+            v,
+            example: *example,
+            pages: pages(v, &config["defaults"], *example)?,
+        });
+    }
+    let (site, mut parts, chapters) = data::context(p, &jobs, root, cache, now)?;
+    fragments::guide(&jobs, &mut parts, &p.guide);
+    let mut model = formats::Model::new(cache);
+    let mut all = Vec::new();
+    let mut examples = Vec::new();
+    let suppress = rows(&p.guide["definition"]["parameter"])
+        .filter(|v| v["code"] == "suppressed-ids")
+        .map(|v| s(&v["value"]))
+        .collect::<BTreeSet<_>>();
+    files::dual(
+        out,
+        Path::new("fhir-publisher-scripts.js"),
+        include_bytes!("site.js"),
+    )?;
+    downloads::generate(out, &jobs)?;
+    downloads::compare_versions(out, cache, &jobs, &p.guide)?;
+
+    for job in &jobs {
+        if !job.example || job.v["resourceType"] == "Questionnaire" {
+            all.push(job.stem.clone());
+        }
+        if job.example {
+            examples.push(job.stem.clone());
+        }
+        let mut public = job.v.clone();
+        if public["language"].is_null() {
+            public["language"] = json!("en");
+        }
+        let key = format!("{}/{}", s(&public["resourceType"]), s(&public["id"]));
+        if suppress.contains(key.as_str()) {
+            public.as_object_mut().unwrap().remove("id");
+        }
+        for fmt in FORMATS {
+            let body = model.serialize(&public, fmt, s(&site["data"]["fhir"]["canonical"]))?;
+            let name = format!("{}.{fmt}", job.stem);
+            files::dual(out, Path::new(&name), body.as_bytes())?;
+            parts.insert(name, esc(&body));
+        }
+    }
+    for fmt in FORMATS {
+        files::bundle(out, "definitions", fmt, &all)?;
+        files::bundle(out, "examples", fmt, &examples)?;
+    }
+    for name in ["assets/js/artifacts-table-data.js", "searchform.html"] {
+        let mut result = output(&templates, name, name, &site, &parts)?;
+        if name == "searchform.html" {
+            let canonical = s(&site["data"]["fhir"]["canonical"]);
+            if canonical.starts_with("http://") || canonical.starts_with("https://") {
+                result = result.replace(
+                    "href=\"history.html\"",
+                    &format!("href=\"{}/history.html\"", esc(canonical)),
+                );
+            }
+        }
+        files::dual(out, Path::new(name), result.as_bytes())?;
+    }
+    for (file, md) in chapters {
+        let wrapper = if md {
+            "{% include template-page-md.html lang='en' %}"
+        } else {
+            "{% include template-page.html lang='en' %}"
+        };
+        templates.add("chapter", wrapper)?;
+        files::page(
+            out,
+            &file,
+            output(&templates, "chapter", &file, &site, &parts)?,
+        )?;
+    }
+    for job in &jobs {
+        let additions = fragments::generate(job, &jobs, &parts);
+        let keys = additions.keys().cloned().collect::<Vec<_>>();
+        parts.extend(additions);
+        for page in &job.pages {
+            let layout = layouts
+                .get(&page.layout)
+                .with_context(|| format!("missing layout {}", page.layout))?;
+            templates.add("layout", &substitute(layout, job.v, &page.fmt))?;
+            files::page(
+                out,
+                &page.file,
+                output(&templates, "layout", &page.file, &site, &parts)?,
+            )?;
+        }
+        for key in keys {
+            parts.remove(&key);
+        }
+    }
+    Ok(())
+}
+pub(crate) use links::audit;
+struct Job<'a> {
+    stem: String,
+    v: &'a Value,
+    example: bool,
+    pages: Vec<Page>,
+}

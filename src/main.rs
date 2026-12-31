@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use octofhir_ig_publisher::{build, check, inspect};
+use octofhir_ig_publisher::{build_with_site, check, inspect};
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
@@ -19,7 +19,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write output/package.tgz and offline QA without rendering a site.
+    /// Write output/package.tgz and offline QA, optionally including the HL7 site.
     Build {
         #[arg(default_value = ".")]
         project: PathBuf,
@@ -28,6 +28,9 @@ enum Command {
         /// FHIR cache with name#version/package directories.
         #[arg(long, value_name = "DIR")]
         package_cache_folder: Option<PathBuf>,
+        /// Render the pinned HL7 site with Maki.
+        #[arg(long)]
+        site: bool,
         /// Use existing generated resources when FSH is present.
         #[arg(long)]
         no_sushi: bool,
@@ -58,19 +61,25 @@ async fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().collect();
     let compat = args.get(1).is_some_and(|s| s == "-ig");
     if compat {
-        if args
+        let disabled = args
             .iter()
             .skip(3)
             .filter(|s| *s == "-generation-off")
-            .count()
-            != 1
-            || args[2].to_string_lossy().starts_with('-')
+            .count();
+        if args
+            .get(2)
+            .is_none_or(|s| s.to_string_lossy().starts_with('-'))
+            || disabled > 1
+            || args.iter().any(|s| s == "--site")
         {
-            eprintln!("igpub: expected -ig PROJECT -generation-off (site generation unsupported)");
+            eprintln!("igpub: expected -ig PROJECT [-generation-off]");
             return ExitCode::from(2);
         }
         args[1] = "build".into();
         args.retain(|s| s != "-generation-off");
+        if disabled == 0 {
+            args.push("--site".into());
+        }
         for arg in args.iter_mut().skip(3) {
             if matches!(
                 arg.to_str(),
@@ -87,6 +96,7 @@ async fn main() -> ExitCode {
             packages,
             package_cache_folder,
             no_sushi,
+            site,
             ..
         } => {
             let Some(cache) = package_cache_folder
@@ -95,7 +105,7 @@ async fn main() -> ExitCode {
                 eprintln!("igpub: specify --package-cache-folder");
                 return ExitCode::from(2);
             };
-            build(&project, &cache, &packages, no_sushi).await
+            build_with_site(&project, &cache, &packages, no_sushi, site).await
         }
         Command::Doctor { project } => inspect(&project),
         Command::Check { project, packages } => check(&project, &packages).await,

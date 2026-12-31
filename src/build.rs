@@ -35,6 +35,9 @@ fn prepare(out: &Path) -> Result<()> {
             existing.push(path);
         }
     }
+    if managed {
+        crate::site::remove_previous(out)?;
+    }
     if !managed {
         ensure!(
             existing.is_empty(),
@@ -55,7 +58,7 @@ fn qa(p: &Project, out: &Path, now: DateTime<Utc>, suppressed: &[crate::Issue]) 
     let mut data = json!({"tool":TOOL,"package-id":ig["packageId"],"ig-ver":ig["version"],"version":"4.0.1",
         "url":ig["url"],"name":ig["name"],"title":ig["title"],"description":ig["description"].as_str().unwrap_or_default(),"status":ig["status"],
         "date":now.to_rfc2822(),"dateISO8601":now.to_rfc3339(),"errs":r.error_count(),
-        "warnings":r.count("warning"),"hints":r.count("information"),"broken-links":0,"suppressed-hints":suppressed.iter().filter(|i|i.severity=="information").count(),"suppressed-warnings":suppressed.iter().filter(|i|i.severity=="warning").count(),"suppressed":suppressed,
+        "warnings":r.count("warning"),"hints":r.count("information"),"broken-links":r.issues.iter().filter(|i|i.code=="broken-link").count(),"suppressed-hints":suppressed.iter().filter(|i|i.severity=="information").count(),"suppressed-warnings":suppressed.iter().filter(|i|i.severity=="warning").count(),"suppressed":suppressed,
         "scope":r.scope,"checked":r.checked,"issues":r.issues});
     if let Some(date) = ig.get("date") {
         data["ig-date"] = date.clone();
@@ -81,6 +84,7 @@ async fn generate(
     cache: &Path,
     packages: &[PathBuf],
     no_sushi: bool,
+    site: bool,
 ) -> Result<Report> {
     let mut p = Project::load(root)?;
     ensure!(
@@ -121,7 +125,16 @@ async fn generate(
     p.report.issues.sort();
     package::write(&p, out, now)?;
     let suppressed = crate::messages::suppress(&mut p, root)?;
+    if site {
+        p.report.scope = "R4 JSON resources, HL7 site via Maki (offline, no external TX)";
+        crate::site::render(&p, root, cache, &out.join("site"), now)?;
+        crate::site::audit(&out.join("site"), &mut p.report)?;
+        p.report.issues.sort();
+    }
     qa(&p, out, now, &suppressed)?;
+    if site {
+        crate::site::archive_site(out)?;
+    }
     Ok(p.report)
 }
 
@@ -131,6 +144,16 @@ pub async fn build(
     cache: &Path,
     packages: &[PathBuf],
     no_sushi: bool,
+) -> Result<Report> {
+    build_with_site(path, cache, packages, no_sushi, false).await
+}
+
+pub async fn build_with_site(
+    path: &Path,
+    cache: &Path,
+    packages: &[PathBuf],
+    no_sushi: bool,
+    site: bool,
 ) -> Result<Report> {
     let root = Project::root(path)?;
     let out = root.join("output");
@@ -148,7 +171,10 @@ pub async fn build(
     prepare(&out)?;
     let result = async {
         let stage = tempfile::tempdir_in(&root)?;
-        let report = generate(&root, stage.path(), cache, packages, no_sushi).await?;
+        let report = generate(&root, stage.path(), cache, packages, no_sushi, site).await?;
+        if site {
+            crate::site::publish(&stage.path().join("site"), &out)?;
+        }
         // Publish QA last. No previous successful artifacts may survive a failed run.
         for name in OUTPUTS {
             fs::rename(stage.path().join(name), out.join(name))?;

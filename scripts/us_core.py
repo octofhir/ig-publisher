@@ -1,4 +1,4 @@
-"""Benchmark generation-off builds of US Core 6.1.0 (Python 3.12+, macOS/Linux)."""
+"""Benchmark package or full-site builds of US Core 6.1.0 (Python 3.12+, macOS/Linux)."""
 
 import argparse
 import hashlib
@@ -120,6 +120,7 @@ def run(cmd, home, project, java):
                 "errs",
                 "warnings",
                 "hints",
+                "broken-links",
                 "suppressed-hints",
                 "suppressed-warnings",
             )
@@ -140,6 +141,11 @@ def benchmark():
     parser.add_argument("--igpub", type=Path, default=ROOT / "target/release/igpub")
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--jira-spec", type=Path, help="Local copy of FHIR-us-core.xml")
+    parser.add_argument(
+        "--site",
+        action="store_true",
+        help="Run Jekyll for Java and Maki for igpub, then compare sites",
+    )
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
     require(args.rounds > 0, "Expected at least one measured round")
@@ -154,6 +160,7 @@ def benchmark():
     if args.jira_spec:
         (project / spec).parent.mkdir(exist_ok=True)
         shutil.copyfile(args.jira_spec, project / spec)
+    flags = [f for f in FLAGS if not args.site or f != "-generation-off"]
     report = {
         "source": REVISION,
         "publisher": "3.0.12",
@@ -163,7 +170,7 @@ def benchmark():
         "java_version": subprocess.check_output(
             ["java", "-version"], stderr=subprocess.STDOUT, text=True
         ).splitlines()[0],
-        "flags": FLAGS,
+        "flags": flags,
         "packages": SUPPORT,
         "warmup": {},
         "samples": [],
@@ -177,9 +184,9 @@ def benchmark():
         for package in SUPPORT:
             shutil.copytree(args.cache / package, cache / package)
         commands[tool] = (
-            ["java", "-Xmx4g", f"-Duser.home={home}", "-jar", jar, *FLAGS]
+            ["java", "-Xmx4g", f"-Duser.home={home}", "-jar", jar, *flags]
             if tool == "java"
-            else [binary, *FLAGS, "-package-cache-folder", cache, "--json"]
+            else [binary, *flags, "-package-cache-folder", cache, "--json"]
         )
 
     def save():
@@ -230,7 +237,10 @@ def benchmark():
         for tool in commands
     }
     save()
-    from us_core_compare import compare
+    if args.site:
+        from us_core_site import compare_pair as compare
+    else:
+        from us_core_compare import compare
 
     report["comparisons"] = [compare(root / str(i)) for i in range(1, args.rounds + 1)]
     save()

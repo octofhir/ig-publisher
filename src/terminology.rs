@@ -118,7 +118,24 @@ impl<'a> Catalog<'a> {
             };
             if row["resourceType"] == "CodeSystem" {
                 self.systems.insert(url.to_owned());
-                if row["content"] == "not-present" {
+                // Version 1 package indexes omit CodeSystem.content. Java rewrites
+                // these indexes on first use. Read the original files in place.
+                let mut external = row["content"] == "not-present";
+                if index["index-version"] == 1
+                    && row["content"].is_null()
+                    && let Some(name) = row["filename"]
+                        .as_str()
+                        .filter(|name| crate::package::token(name) && name.ends_with(".json"))
+                {
+                    let path = dir.join(name);
+                    if path.is_file() && !path.is_symlink() {
+                        let cs = read_json(&path)?;
+                        external = cs["resourceType"] == "CodeSystem"
+                            && cs["url"] == url
+                            && cs["content"] == "not-present";
+                    }
+                }
+                if external {
                     self.external.insert(url.to_owned());
                 }
             }
@@ -853,6 +870,28 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_code_system_index_uses_local_content() {
+        let cache = tempfile::tempdir().unwrap();
+        let dir = cache.path().join("sample#1/package");
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = json!({"index-version":1,"files":[{"filename":"CodeSystem-test.json","resourceType":"CodeSystem","url":"urn:sample","version":"1"}]}).to_string();
+        std::fs::write(dir.join(".index.json"), &index).unwrap();
+        std::fs::write(
+            dir.join("CodeSystem-test.json"),
+            json!({"resourceType":"CodeSystem","url":"urn:sample","content":"not-present"})
+                .to_string(),
+        )
+        .unwrap();
+        let mut c = Catalog::default();
+        c.index(cache.path(), "sample#1").unwrap();
+        assert!(c.external.contains("urn:sample"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".index.json")).unwrap(),
+            index
+        );
+    }
 
     #[test]
     fn expansion_checks_url_version_code_and_display() {

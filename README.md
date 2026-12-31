@@ -1,12 +1,12 @@
 # OctoFHIR IG Publisher
 
-`igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and building R4 JSON packages offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
+`igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and building R4 JSON packages and English development sites offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
 
-**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). Keep the HL7 Publisher for production QA, site generation and release publication.
+**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). The [site comparison](docs/us-core-site.md) covers US Core 6.1.0 with one pinned HL7 template family. Keep the HL7 Publisher for production QA and release publication.
 
 ## Try the clinic guide
 
-Build with stable Rust. The first build needs access to the Rust crate registry or a populated Cargo cache.
+Build with stable Rust. The first build needs access to the Rust crate registry and the pinned Maki Git revision, or a populated Cargo cache.
 
 ```sh
 cargo build --locked
@@ -57,6 +57,17 @@ The clinic producer intentionally has two invalid examples. In Java compatibilit
 - The build uses existing JSON, including pre-generated FSH resources with `--no-sushi`. It never executes project scripts. Refresh generated inputs before building.
 - Use a clean project copy for each publisher. Builds lock their output, stage new files and publish `qa.json` last. A failed build after acquiring managed output replaces old results with an exception report. Conflicting unmanaged output and concurrent writers are refused. Always check process status before reading QA.
 
+## Render an HL7 development site
+
+Use a trusted R4 guide and unpacked packages from the [US Core site setup](docs/us-core-site.md). Both commands enable Maki. Run either on a clean copy.
+
+```sh
+igpub build path/to/guide --site --no-sushi
+igpub -ig path/to/guide -no-sushi -tx n/a -no-network
+```
+
+Open `output/en/index.html` or serve `output/` locally. The site includes resource pages, a local link audit, downloads and `full-ig.zip`. The Java-style command returns 0 for a completed build with QA errors. Check `qa.json` or use `build --site` for strict exit codes. Omit `--site` from `build` or pass `-generation-off` with `-ig` to skip the site. A new build removes files listed in the previous site manifest.
+
 ## Scope
 
-Only flat R4 JSON resource directories are supported. Snapshot tests cover inherited cardinalities, identifier and backbone slices, choice restrictions and typed Bundle entries. The build reads selected location-specific suppressions from `input/ignoreWarnings.txt` and records them in `qa.json`. Other differential patterns and suppression formats need independent verification. Native FSH, template execution, remote terminology, link checks and site artifacts remain outside this build. See the [Java interoperability test and known differences](docs/compatibility.md) and the [HL7 reference project](https://github.com/HL7/fhir-ig-publisher).
+Only flat R4 JSON resource directories are supported. Snapshot tests cover inherited cardinalities, identifier and backbone slices, choice restrictions and typed Bundle entries. The build reads selected location-specific suppressions from `input/ignoreWarnings.txt` and records them in `qa.json`. Other differential patterns and suppression formats need independent verification. Site generation supports selected Liquid and Markdown constructs and local English links. Native FSH compilation, Ant tasks, Jekyll plugins and remote terminology remain outside this build. See the [Java interoperability test and known differences](docs/compatibility.md) and the [HL7 reference project](https://github.com/HL7/fhir-ig-publisher).

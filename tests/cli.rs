@@ -199,12 +199,16 @@ fn confines_paths_to_the_project() {
 }
 
 #[test]
-fn rejects_site_generation() {
-    let output = Command::new(env!("CARGO_BIN_EXE_igpub"))
-        .args(["-ig", "fixtures/r4"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+fn rejects_unsupported_site_template() {
+    let guide = fixture("r4");
+    let cache = core_cache();
+    let error = run(
+        guide.path(),
+        "-ig",
+        &["-package-cache-folder", cache.path().to_str().unwrap()],
+        2,
+    );
+    assert!(error["error"].as_str().unwrap().contains("site requires"));
 }
 
 // Minimal snapshot inputs for offline CI. The interop runner uses the real R4 package.
@@ -615,5 +619,80 @@ fn apply_parameters_override_canonical_metadata_and_check_generated_menu() {
             .unwrap()
             .iter()
             .any(|i| i["code"] == "menu-dropdown" && i["severity"] == "error")
+    );
+}
+
+#[test]
+fn maki_site_uses_inherited_layouts_and_cleans_owned_files() {
+    let guide = fixture("r4");
+    let cache = core_cache();
+    let root = guide.path();
+    let out = root.join("output");
+    let ini = root.join("ig.ini");
+    fs::write(
+        &ini,
+        fs::read_to_string(&ini)
+            .unwrap()
+            .replace("fhir2.base.template#1.1.1", "hl7.fhir.template#2.2.0"),
+    )
+    .unwrap();
+    let mut prior = None;
+    for id in [
+        "fhir2.base.template#1.1.1",
+        "hl7.base.template#2.2.0",
+        "hl7.fhir.template#2.2.0",
+    ] {
+        let (name, ver) = id.split_once('#').unwrap();
+        let dir = cache.path().join(id);
+        fs::create_dir_all(dir.join("package")).unwrap();
+        fs::create_dir_all(dir.join("includes")).unwrap();
+        let mut meta = json!({"name":name,"version":ver,"type":"fhir.template"});
+        if let Some((parent, version)) = prior {
+            meta["base"] = json!(parent);
+            meta["dependencies"][parent] = json!(version);
+            fs::write(dir.join("includes/_append.header.html"), name).unwrap();
+        }
+        fs::write(dir.join("package/package.json"), meta.to_string()).unwrap();
+        prior = Some((name, ver));
+    }
+    let base = cache.path().join("fhir2.base.template#1.1.1");
+    let config = json!({"defaults":{"Any":{"template-base":"template/layouts/basic.html","base":"{{[type]}}-{{[id]}}.html"},"ImplementationGuide:base":{"template-base":""}}});
+    for (name,data) in [
+      ("config.json",config.to_string()),
+      ("translations/stringsBase.json","{}".into()),
+      ("translations/stringsArtifacts.json","{}".into()),
+      ("includes/header.html","{% include en/menu.xml %}".into()),
+      ("includes/template-page.html","{{page.name}}".into()),
+      ("includes/template-page-md.html","{% include header.html %}{% capture body %}{% include index.md %}{% endcapture %}{{body | markdownify}}".into()),
+      ("layouts/basic.html","<html><title>{{[id]}}</title><a href=\"index.html\">Home</a></html>".into()),
+      ("content/searchform.html","<title>Search</title>".into()),
+      ("content/assets/js/artifacts-table-data.js","var rows = {{site.data.artifactsTable | jsonify}}".into()),
+    ]{
+        let target=base.join(name);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target,data).unwrap();
+    }
+    let cache_path = cache.path().to_str().unwrap();
+    run(root, "-ig", &["-package-cache-folder", cache_path], 0);
+    let home = fs::read_to_string(out.join("en/index.html")).unwrap();
+    assert!(home.contains("hl7.base.templatehl7.fhir.template"));
+    assert!(home.contains("<p>The clinic requires"));
+    assert!(out.join("en/Patient-valid.html").is_file());
+    assert!(out.join("full-ig.zip").is_file());
+    assert_eq!(read(out.join("qa.json"))["broken-links"], 0);
+    fs::write(out.join("en/custom.html"), "owned by user").unwrap();
+    run(
+        root,
+        "-ig",
+        &["-generation-off", "-package-cache-folder", cache_path],
+        0,
+    );
+    assert!(!out.join("en/Patient-valid.html").exists());
+    assert!(out.join("en/custom.html").is_file());
+    fs::write(out.join("index.html"), "unmanaged").unwrap();
+    run(root, "-ig", &["-package-cache-folder", cache_path], 2);
+    assert_eq!(
+        fs::read_to_string(out.join("index.html")).unwrap(),
+        "unmanaged"
     );
 }

@@ -2,6 +2,8 @@
 
 The [US Core source tree](https://github.com/HL7/US-Core/tree/7dd8da082d9ece3a9cde209d7f5b792c082988c2) provides 209 definitions, 183 examples and one generated ImplementationGuide. Both builds use these R4 JSON inputs unchanged. The runner replaces the floating template reference in each copy of `ig.ini` with `hl7.fhir.template#2.2.0`. It never installs a reference US Core 6.1.0 package.
 
+For the separate comparison with site generation enabled, see [US Core with Maki and HL7 templates](us-core-site.md).
+
 ## Reproduce
 
 Use Python 3.12 or later with SQLite deserialization on macOS or Linux, Java (tested with Corretto 22), the [3.0.12 publisher JAR](https://github.com/HL7/fhir-ig-publisher/releases/tag/3.0.12) and a local FHIR cache. The [runner](../scripts/us_core.py) verifies the JAR digest. It expects unpacked packages at `CACHE/packageId#version/package/package.json`. The list includes prior US Core releases requested by the guide.

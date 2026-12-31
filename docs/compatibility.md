@@ -53,7 +53,7 @@ The fast Rust tests use a small synthetic core for offline CI. The Java test req
 
 ### Boundaries of the comparison
 
-The native clinic producer reports two errors, four warnings and three hints. Java reports two errors, four warnings and six hints. The native checks include missing terminology OIDs, profile example coverage and the availability of the language code system. The native build does not execute the Java template lifecycle or check links.
+The native clinic producer reports two errors, four warnings and three hints. Java reports two errors, four warnings and six hints. The native checks include missing terminology OIDs, profile example coverage and the availability of the language code system. The package-only build skips template execution and link checks.
 
 ## SMART App Launch 2.2.0
 
@@ -92,6 +92,10 @@ Missing terminology OIDs are errors for HL7 and FHIR guides and warnings otherwi
 
 The package validation summary records resource findings before suppression. Native QA keeps the suppressed findings under `suppressed`. Supported rules include selected Java messages with exact resource and array locations, narrative recommendations, example descriptions and terminology diagnostics. Suppressions never hide errors. Wildcard matching and the full Java ruleset remain unverified.
 
-### Reproduction note for a site build
+### Site generation
 
-The JSON fixtures omit the optional page tree. In a separate test with a toc.html root and index.html child, Publisher 3.0.12 with fhir2.base.template 1.1.1 and generation disabled stopped while writing `temp/pages/_includes/en/toc.xml`. The observed run wrote an exception in QA without producing a package. Retest this combination separately when implementing page generation.
+The [US Core site run](us-core-site.md) compares Maki with Java and Jekyll. Compatibility covers a pinned HL7 template chain, page inventories, profile anchors and download checks. The full-site QA reports differ.
+
+### Java fixture caveat
+
+The JSON fixtures omit the optional page tree. In a separate test with a toc.html root and index.html child, Publisher 3.0.12 with fhir2.base.template 1.1.1 and generation disabled stopped while writing `temp/pages/_includes/en/toc.xml`. The observed run wrote an exception in QA without producing a package. The US Core runner creates this empty directory while Java prepares its working tree.
