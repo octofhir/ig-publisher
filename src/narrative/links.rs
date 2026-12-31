@@ -100,7 +100,7 @@ impl Links {
                 } else if f["resourceType"] == "NamingSystem"
                     && let Some(id) = f["id"].as_str().filter(|s| safe(s))
                 {
-                    // Resolve IETF identifier namespaces using the selected
+                    // Resolve registered identifier namespaces using the selected
                     // terminology package. Never use the identifier as a URL.
                     let file = dir.join(format!("NamingSystem-{id}.json"));
                     if file.is_file()
@@ -112,8 +112,9 @@ impl Links {
                         for uid in ns["uniqueId"].as_array().into_iter().flatten() {
                             if uid["type"] == "uri"
                                 && uid["preferred"] == true
-                                && let Some(urn) =
-                                    uid["value"].as_str().filter(|s| s.starts_with("urn:ietf:"))
+                                && let Some(urn) = uid["value"].as_str().filter(|s| {
+                                    s.starts_with("urn:ietf:") || s.starts_with("urn:oid:")
+                                })
                             {
                                 links.naming_systems.insert(urn.into(), id.into());
                             }
@@ -316,6 +317,34 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preferred_oid_identifiers_link_to_the_selected_terminology_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut project = Project::load(Path::new("fixtures/r4")).unwrap();
+        project.report.dependencies = vec!["hl7.terminology.r4#6.2.0".into()];
+        let dir = tmp.path().join("hl7.terminology.r4#6.2.0/package");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".index.json"),
+            json!({"files":[{"resourceType":"NamingSystem","id":"lab"}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("NamingSystem-lab.json"),
+            json!({"resourceType":"NamingSystem","id":"lab","uniqueId":[
+                {"type":"uri","value":"urn:oid:1.2.3","preferred":true},
+                {"type":"uri","value":"urn:oid:1.2.4","preferred":false}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let links = Links::index(&project, tmp.path());
+        assert_eq!(
+            links.resolve("urn:oid:1.2.3").as_deref(),
+            Some("http://terminology.hl7.org/6.2.0/NamingSystem-lab.html")
+        );
+        assert!(links.resolve("urn:oid:1.2.4").is_none());
+    }
     #[test]
     fn naming_system_is_a_fallback_for_identifiers() {
         let mut links = Links::default();

@@ -505,7 +505,7 @@ pub(super) fn inputs(p: &mut Project, out: &Path, guide: &Guide, names: &Parts) 
         if v["text"]["div"].is_string() && v["url"].is_null() {
             for id in rows(&v["identifier"]) {
                 if let Some(page) = names.get(s(&id["system"]))
-                    && (!declared_terminology || links.contains(page))
+                    && links.contains(page)
                 {
                     check_target(page.clone());
                 }
