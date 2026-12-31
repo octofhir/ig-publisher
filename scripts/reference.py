@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -29,12 +30,25 @@ def require(condition, reason):
         raise SystemExit(reason)
 
 
-def publish(jar, home, name, expected):
+def fixture(home, name):
     project = home / name
     source = ROOT / "fixtures" / name
-    project.mkdir()
+    project.mkdir(parents=True)
     shutil.copy(source / "ig.ini", project)
     shutil.copytree(source / "input", project / "input")
+    return project
+
+
+def publish(jar, home, name, expected, negative=False):
+    project = fixture(home, name)
+    if negative:
+        reader = project / "input/examples/Patient-reader.json"
+        patient = json.loads(reader.read_bytes())
+        del patient["birthDate"]
+        patient["identifier"][0]["system"] = (
+            "https://example.org/fhir/clinic/id/regional"
+        )
+        reader.write_text(json.dumps(patient), encoding="utf-8")
     command = [
         "java",
         "-Xmx2g",
@@ -81,6 +95,24 @@ def publish(jar, home, name, expected):
             if k.startswith("Patient/")
         }
         require(got == expected, f"Unexpected Java example verdicts: {got}")
+        if negative:
+            with archive.extractfile("package/other/validation-oo.json") as src:
+                outcomes = json.load(src)
+            issues = next(
+                e["resource"]["issue"]
+                for e in outcomes["entry"]
+                if e["resource"]["id"] == "Patient-reader"
+            )
+            errors = [i for i in issues if i["severity"] == "error"]
+            messages = [json.dumps(i) for i in errors]
+            require(
+                any("birthDate" in m for m in messages)
+                and any("identifier" in m and "local" in m for m in messages),
+                f"Expected inherited minimum and local slice errors: {messages}",
+            )
+            print(
+                "Java enforced the inherited birthDate minimum and required local slice."
+            )
         if name == "r4":
             dest = home / ".fhir/packages/example.clinic#0.1.0"
             require(not dest.exists(), "Expected a clean versioned cache")
@@ -112,11 +144,152 @@ def check(binary, name, reference, extra=()):
     print(f"igpub matches Java per-patient error counts: {actual}", flush=True)
 
 
+def seed(home, cache):
+    packages = home / ".fhir/packages"
+    missing = [
+        p for p in PACKAGES if not (cache / p / "package/package.json").is_file()
+    ]
+    require(not missing, f"Missing cached packages: {missing}")
+    for package in PACKAGES:
+        shutil.copytree(cache / package, packages / package)
+    return packages
+
+
+def compare(reference, native):
+    fields = ("id", "path", "base", "min", "max", "sliceName", "fixedUri", "slicing")
+    a, b = [json.loads((out / "qa.json").read_bytes()) for out in (reference, native)]
+    for key in ("package-id", "ig-ver", "version", "errs", "broken-links"):
+        require(a[key] == b[key], f"QA mismatch for {key}")
+    with (
+        tarfile.open(reference / "package.tgz") as a,
+        tarfile.open(native / "package.tgz") as b,
+    ):
+        require(sorted(a.getnames()) == sorted(b.getnames()), "Archive members differ")
+
+        def read(pair, name):
+            with pair.extractfile("package/" + name) as src:
+                return json.load(src)
+
+        def rows(archive):
+            with archive.extractfile("package/.index.db") as src:
+                db = sqlite3.connect(":memory:")
+                try:
+                    db.deserialize(src.read())
+                    return db.execute(
+                        "SELECT * FROM ResourceList ORDER BY FileName"
+                    ).fetchall()
+                finally:
+                    db.close()
+
+        require(rows(a) == rows(b), "SQLite index rows differ")
+        for name in [
+            ".index.json",
+            "other/validation-summary.json",
+            "package.json",
+            "other/spec.internals",
+        ]:
+            x, y = [read(t, name) for t in (a, b)]
+            if name == "other/validation-summary.json":
+                x, y = [{k: v["errors"] for k, v in obj.items()} for obj in (x, y)]
+            elif name == "package.json":
+                x, y = [
+                    {
+                        k: obj[k]
+                        for k in (
+                            "name",
+                            "version",
+                            "canonical",
+                            "type",
+                            "fhirVersions",
+                            "dependencies",
+                            "directories",
+                        )
+                    }
+                    for obj in (x, y)
+                ]
+            elif name == "other/spec.internals":
+                x, y = x["paths"], y["paths"]
+            require(x == y, f"Contract mismatch for {name}")
+        for name in ("dated-patient", "clinic-patient"):
+            x, y = [
+                read(t, f"StructureDefinition-{name}.json")["snapshot"]["element"]
+                for t in (a, b)
+            ]
+            for left, right in zip(x, y, strict=True):
+                for field in fields:
+                    require(
+                        left.get(field) == right.get(field),
+                        f"{left['id']}: mismatch in {field}",
+                    )
+            print(f"{name}: matched {len(x)} snapshot rows")
+        print(
+            f"Matched {len(a.getnames())} archive paths, index, package metadata, canonical paths and resource errors."
+        )
+
+
+def interop(binary, jar, cache, home, expected):
+    producer = fixture(home / "native", "r4")
+    result = subprocess.run(
+        [
+            binary,
+            "-ig",
+            producer,
+            "-generation-off",
+            "-no-sushi",
+            "-no-network",
+            "-tx",
+            "n/a",
+            "-package-cache-folder",
+            cache,
+            "--json",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=90,
+    )
+    require(result.returncode == 0, result.stdout + result.stderr)
+    out = producer / "output"
+    qa = json.loads((out / "qa.json").read_bytes())
+    require(qa["errs"] == sum(expected.values()), "Unexpected producer errors")
+    print(
+        f"Native QA: {qa['errs']} errors, {qa['warnings']} warnings, {qa['hints']} hints"
+    )
+    compare(home / "r4/output", out)
+    for negative in (False, True):
+        isolated = home / ("negative" if negative else "positive")
+        packages = seed(isolated, cache)
+        require(
+            not list(packages.glob("example.clinic#*")),
+            "Expected a clean consumer cache",
+        )
+        dest = packages / "example.clinic#0.1.0"
+        with tarfile.open(out / "package.tgz") as archive:
+            archive.extractall(dest, filter="data")
+        print(
+            f"Java consumer with native package, negative control = {negative}",
+            flush=True,
+        )
+        got = publish(
+            jar, isolated, "consumer", {"reader": 2 if negative else 0}, negative
+        )
+        require(
+            list(packages.glob("example.clinic#*")) == [dest],
+            "Unexpected second copy of clinic package",
+        )
+        if not negative:
+            check(binary, "consumer", got, ["--package-dir", dest / "package"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jar", required=True, type=Path)
     parser.add_argument("--cache", type=Path, default=Path.home() / ".fhir/packages")
     parser.add_argument("--igpub", type=Path, default=ROOT / "target/debug/igpub")
+    parser.add_argument(
+        "--interop",
+        action="store_true",
+        help="Build a native package and run Java consumers in fresh homes",
+    )
     args = parser.parse_args()
     jar = args.jar.resolve(strict=True)
     binary = args.igpub.resolve(strict=True)
@@ -127,15 +300,7 @@ def main():
         )
     with tempfile.TemporaryDirectory(prefix="igpub-reference-") as tmp:
         home = Path(tmp).resolve()
-        packages = home / ".fhir/packages"
-        missing = [
-            p
-            for p in PACKAGES
-            if not (args.cache / p / "package/package.json").is_file()
-        ]
-        require(not missing, f"Missing cached packages: {missing}")
-        for package in PACKAGES:
-            shutil.copytree(args.cache / package, packages / package)
+        packages = seed(home, args.cache)
         primary = publish(
             jar,
             home,
@@ -143,6 +308,9 @@ def main():
             {"valid": 0, "both": 0, "missing-date": 1, "missing-local": 1},
         )
         check(binary, "r4", primary)
+        if args.interop:
+            interop(binary, jar, args.cache, home, primary)
+            return
         package = packages / "example.clinic#0.1.0/package"
         # Require the versioned package extracted from the archive, not the auto-installed dev copy.
         dev = packages / "example.clinic#dev"

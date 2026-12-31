@@ -17,6 +17,7 @@ pub(crate) struct Resource {
 }
 
 pub(crate) struct Project {
+    pub guide: Value,
     pub report: Report,
     pub resources: BTreeMap<String, Resource>,
     pub declared: BTreeMap<String, Declaration>,
@@ -117,7 +118,7 @@ fn dependencies(ig: &Value) -> Vec<String> {
 }
 
 impl Project {
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn root(path: &Path) -> Result<PathBuf> {
         let path = path
             .canonicalize()
             .with_context(|| format!("opening {}", path.display()))?;
@@ -132,6 +133,10 @@ impl Project {
                 .context("missing project directory")?
                 .to_owned()
         };
+        Ok(root)
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let root = Self::root(path)?;
         let (guide, template) =
             ini(&fs::read_to_string(local(&root, "ig.ini")?).context("reading ig.ini")?)?;
         let input = local(&root, &guide)?;
@@ -182,6 +187,7 @@ impl Project {
                 },
             );
             return Ok(Self {
+                guide: Value::Null,
                 report,
                 resources,
                 declared,
@@ -329,6 +335,7 @@ impl Project {
         }
         report.resources = resources.len();
         Ok(Self {
+            guide: ig,
             report,
             resources,
             declared,

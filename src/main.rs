@@ -1,13 +1,13 @@
 use clap::{Parser, Subcommand};
-use octofhir_ig_publisher::{check, inspect};
+use octofhir_ig_publisher::{build, check, inspect};
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(
     name = "igpub",
     version,
-    about = "Inspect FHIR guides and validate local R4 examples offline",
-    after_help = "Publication is not implemented. No output files are written."
+    about = "Inspect, validate and package R4 JSON guides offline",
+    after_help = "Also accepts -ig PROJECT -generation-off -no-sushi -tx n/a -no-network."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -19,6 +19,25 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Write output/package.tgz and offline QA without rendering a site.
+    Build {
+        #[arg(default_value = ".")]
+        project: PathBuf,
+        #[arg(long = "package-dir", value_name = "DIR")]
+        packages: Vec<PathBuf>,
+        /// FHIR cache with name#version/package directories.
+        #[arg(long, value_name = "DIR")]
+        package_cache_folder: Option<PathBuf>,
+        /// Use existing generated resources when FSH is present.
+        #[arg(long)]
+        no_sushi: bool,
+        #[arg(long, hide = true)]
+        no_network: bool,
+        #[arg(long,hide=true,value_parser=["n/a"])]
+        tx: Option<String>,
+        #[arg(long, hide = true)]
+        no_errors: bool,
+    },
     /// Inspect ig.ini and report inputs without running any project scripts.
     Doctor {
         #[arg(default_value = ".")]
@@ -36,8 +55,48 @@ enum Command {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let compat = args.get(1).is_some_and(|s| s == "-ig");
+    if compat {
+        if args
+            .iter()
+            .skip(3)
+            .filter(|s| *s == "-generation-off")
+            .count()
+            != 1
+            || args[2].to_string_lossy().starts_with('-')
+        {
+            eprintln!("igpub: expected -ig PROJECT -generation-off (site generation unsupported)");
+            return ExitCode::from(2);
+        }
+        args[1] = "build".into();
+        args.retain(|s| s != "-generation-off");
+        for arg in args.iter_mut().skip(3) {
+            if matches!(
+                arg.to_str(),
+                Some("-no-sushi" | "-tx" | "-no-network" | "-package-cache-folder" | "-no-errors")
+            ) {
+                *arg = format!("-{}", arg.to_string_lossy()).into();
+            }
+        }
+    }
+    let cli = Cli::parse_from(args);
     let result = match cli.command {
+        Command::Build {
+            project,
+            packages,
+            package_cache_folder,
+            no_sushi,
+            ..
+        } => {
+            let Some(cache) = package_cache_folder
+                .or_else(|| std::env::home_dir().map(|p| p.join(".fhir/packages")))
+            else {
+                eprintln!("igpub: specify --package-cache-folder");
+                return ExitCode::from(2);
+            };
+            build(&project, &cache, &packages, no_sushi).await
+        }
         Command::Doctor { project } => inspect(&project),
         Command::Check { project, packages } => check(&project, &packages).await,
     };
@@ -48,7 +107,7 @@ async fn main() -> ExitCode {
             } else {
                 print!("{report}")
             }
-            ExitCode::from(u8::from(report.error_count() > 0))
+            ExitCode::from(u8::from(!compat && report.error_count() > 0))
         }
         Err(err) => {
             if cli.json {

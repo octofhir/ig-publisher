@@ -1,6 +1,11 @@
-//! Read-only IG discovery and offline checks. Publishing is a separate future stage.
+//! Offline FHIR R4 guide discovery, validation and packaging.
+mod build;
+mod package;
 mod project;
+mod snapshot;
 mod validation;
+
+pub use build::build;
 
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -95,7 +100,8 @@ pub async fn check(path: &Path, packages: &[PathBuf]) -> Result<Report> {
     );
     project.report.scope = "R4 JSON examples (offline, no templates or external TX)";
     if project.report.error_count() == 0 {
-        validation::run(&mut project, packages).await?;
+        let deps = validation::load_dependencies(packages, &project.report.dependencies, None)?;
+        validation::run(&mut project, &deps, false).await?;
     }
     project.report.issues.sort();
     Ok(project.report)

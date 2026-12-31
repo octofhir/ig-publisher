@@ -32,7 +32,30 @@ For each fixture the runner invokes Java with `-ig . -generation-off -no-sushi -
 | missing-local | 1 | Required local slice absent |
 | reader | 0 | Profile resolved from the exact package version |
 
-The consumer reads the extracted Java package. The test removes the automatically installed development copy before building the consumer. Passing this comparison establishes per-example error counts for these inputs only. Native package production, complete QA parity and Java consumption of a native archive remain open.
+The consumer reads the extracted Java package. The test removes the automatically installed development copy before building the consumer. Passing this comparison establishes per-example error counts for these inputs only. Use the additional test below for native packaging.
+
+## E2 · Native package to Java consumer
+
+Use the same dependencies as above and a Python build with SQLite deserialization support.
+
+```sh
+cargo build --locked
+python3 scripts/reference.py --interop --jar /path/to/publisher.jar --cache "$HOME/.fhir/packages"
+```
+
+1. The runner builds the reference producer with Java 3.0.12. It checks the JAR digest and compares patient errors with `igpub check`.
+2. The standalone Rust binary builds a separate copy of the same inputs with generation disabled. The runner compares all 15 archive paths, JSON index, SQLite ResourceList rows, package identity and dependencies, canonical path map, resource error counts and selected QA fields.
+3. It compares each snapshot row in order for `id`, `path`, `base`, `min`, `max`, `sliceName`, `fixedUri` and `slicing`. The parent has 45 elements and the child has 63. The check does not assert byte equivalence, reference target version suffixes, narrative or all type extensions.
+4. Each Java consumer receives a new user home with the eight pinned support packages. The only clinic dependency is extracted from the native archive as `example.clinic#0.1.0`. Java must finish, emit its own package and QA, and report zero errors on the original reader.
+5. In another home the runner removes the reader's birth date and changes its identifier system to regional. It requires two Java errors and checks the OperationOutcome for the inherited minimum and local slice. The repository fixtures stay unchanged.
+
+The fast Rust tests use a small synthetic core for offline CI. The Java test requires the full R4 core and is run separately.
+
+### Boundaries of the comparison
+
+The native producer validates the source guide and resources, warns about missing terminology OIDs and profiles without direct examples, and checks the supported differential merges. Its clinic QA has two errors, three warnings and zero hints. Java reports two errors, four warnings and six hints. The extra Java warning concerns unavailable BCP 47 terminology for `en`. Native QA does not reproduce Java informational messages, suppression handling, template lifecycle or link checks. A zero in an unsupported category conveys no coverage.
+
+The packaged guide defaults to English with the pinned base template. Its implicit dependencies are HL7 Terminology R4 7.6.0 and Extensions R4 5.4.1 unless overridden. Only explicit local dependencies participate in native validation. The offline package contains canonical page mappings for consumers. No HTML site is rendered. The Java-style switch subset is documented in the [CLI guide](../README.md#build-a-development-package).
 
 ### Reproduction note for a site build
 

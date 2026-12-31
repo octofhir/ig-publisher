@@ -12,14 +12,36 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-fn load_dependencies(dirs: &[PathBuf], required: &[String]) -> Result<Vec<Resource>> {
+pub(crate) fn load_dependencies(
+    dirs: &[PathBuf],
+    required: &[String],
+    cache: Option<&Path>,
+) -> Result<Vec<Resource>> {
     let mut loaded = BTreeSet::new();
     let mut defs = vec![];
-    for dir in dirs {
+    // Prefer explicitly supplied packages, then fill missing exact versions from the build cache.
+    let mut queue: std::collections::VecDeque<_> =
+        dirs.iter().cloned().map(|dir| (dir, None)).collect();
+    if let Some(cache) = cache {
+        for dep in required {
+            let (name, version) = dep.split_once('#').context("invalid dependency")?;
+            ensure!(
+                crate::package::token(name) && crate::package::token(version),
+                "expected exact packageId and version for {dep}"
+            );
+            if dep != "hl7.fhir.r4.core#4.0.1" {
+                queue.push_back((cache.join(dep).join("package"), Some(dep)));
+            }
+        }
+    }
+    for (dir, expected) in queue {
+        if expected.is_some_and(|dep| loaded.contains(dep)) {
+            continue;
+        }
         let dir = dir
             .canonicalize()
             .with_context(|| format!("opening {}", dir.display()))?;
@@ -39,6 +61,9 @@ fn load_dependencies(dirs: &[PathBuf], required: &[String]) -> Result<Vec<Resour
                 .as_str()
                 .context("missing package version")?
         );
+        if let Some(dep) = expected {
+            ensure!(*dep == id, "cache entry {dep} contains {id}");
+        }
         ensure!(loaded.insert(id.clone()), "duplicate dependency {id}");
         if let Some(versions) = manifest["fhirVersions"].as_array() {
             ensure!(
@@ -97,8 +122,7 @@ fn profile_keys<'a>(resource: &'a Value, declared: Option<&'a str>) -> Result<BT
     Ok(urls)
 }
 
-pub(crate) async fn run(project: &mut Project, packages: &[PathBuf]) -> Result<()> {
-    let deps = load_dependencies(packages, &project.report.dependencies)?;
+pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> Result<()> {
     let mut schemas = get_schemas(FhirVersion::R4).clone();
     let mut provider = InMemorySchemaProvider::new();
     let mut types = BTreeMap::new();
@@ -174,37 +198,43 @@ pub(crate) async fn run(project: &mut Project, packages: &[PathBuf]) -> Result<(
         .with_core_release(FhirVersion::R4)
         .with_core_codings(FhirVersion::R4, false)
         .with_local_terminology(Arc::new(terms));
-    for (key, res) in &project.resources {
-        let data = &res.data;
+    let inputs = project
+        .resources
+        .iter()
+        .map(|(key, r)| (project.declared.get(key), &r.file, &r.data));
+    let guide_file = project.report.guide.clone();
+    let guide = all.then_some((None, &guide_file, &project.guide));
+    for (declaration, file, data) in inputs.chain(guide) {
         let kind = data["resourceType"]
             .as_str()
             .context("missing resourceType")?;
-        let declaration = project.declared.get(key);
+
         let declared = match declaration {
             Some(Declaration::Example(url)) => url.as_deref(),
             _ => None,
         };
-        if !res.file.contains("/examples/")
+        if !all
+            && !file.contains("/examples/")
             && !matches!(declaration, Some(Declaration::Example(_)))
             && data.pointer("/meta/profile").is_none()
         {
             continue;
         }
         let mut names = vec![];
-        for url in profile_keys(data, declared).with_context(|| res.file.clone())? {
+        for url in profile_keys(data, declared).with_context(|| file.clone())? {
             match types.get(url) {
                 Some(t) if t == kind => names.push(url.to_owned()),
                 Some(t) => project.report.error(
-                    &res.file,
+                    file,
                     "profile-type",
                     format!("{url} constrains {t}, received {kind}"),
                 ),
-                None => project.report.error(&res.file, "missing-profile", url),
+                None => project.report.error(file, "missing-profile", url),
             }
         }
         if names.is_empty() {
             if !types.contains_key(kind) {
-                project.report.error(&res.file, "unknown-type", kind);
+                project.report.error(file, "unknown-type", kind);
                 continue;
             }
             names.push(kind.to_owned());
@@ -214,7 +244,7 @@ pub(crate) async fn run(project: &mut Project, packages: &[PathBuf]) -> Result<(
         for (severity, items) in [("error", result.errors), ("warning", result.warnings)] {
             for e in items {
                 project.report.issues.push(Issue {
-                    file: res.file.clone(),
+                    file: file.clone(),
                     severity,
                     code: e.error_type,
                     path: e
@@ -232,8 +262,80 @@ pub(crate) async fn run(project: &mut Project, packages: &[PathBuf]) -> Result<(
             }
         }
     }
-    if project.report.checked == 0 && project.report.error_count() == 0 {
+    if !all && project.report.checked == 0 && project.report.error_count() == 0 {
         bail!("no JSON examples found to check");
     }
     Ok(())
+}
+
+/// Offline publication checks, independent of per-instance validation.
+pub(crate) fn publication_checks(project: &mut Project) {
+    let mut examples = BTreeSet::new();
+    for (key, res) in &project.resources {
+        let declared = match project.declared.get(key) {
+            Some(Declaration::Example(url)) => url.as_deref(),
+            _ if res.file.contains("/examples/") => None,
+            _ => continue,
+        };
+        if let Ok(keys) = profile_keys(&res.data, declared) {
+            examples.extend(keys);
+        }
+    }
+    for (key, res) in &project.resources {
+        if matches!(project.declared.get(key), Some(Declaration::Example(_)))
+            || res.file.contains("/examples/")
+        {
+            continue;
+        }
+        let data = &res.data;
+        let mut warn = |code: &str, path: &str, message: &str| {
+            project.report.issues.push(Issue {
+                file: res.file.clone(),
+                severity: "warning",
+                code: code.into(),
+                path: path.into(),
+                message: message.into(),
+            })
+        };
+        match data["resourceType"].as_str() {
+            Some("CodeSystem" | "ValueSet") => {
+                let has_oid = data["identifier"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|v| {
+                        v["system"] == "urn:ietf:rfc:3986"
+                            && v["value"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with("urn:oid:"))
+                    });
+                if !has_oid {
+                    warn(
+                        "missing-oid",
+                        "identifier",
+                        "Consider an OID for use in systems that identify terminology by OID.",
+                    );
+                }
+            }
+            Some("StructureDefinition")
+                if data["kind"] == "resource"
+                    && data["derivation"] == "constraint"
+                    && data["abstract"] == false =>
+            {
+                if let Some(url) = data["url"].as_str()
+                    && !examples.contains(url)
+                    && !data["version"]
+                        .as_str()
+                        .is_some_and(|v| examples.contains(format!("{url}|{v}").as_str()))
+                {
+                    warn(
+                        "no-profile-example",
+                        "url",
+                        "No example directly declares this profile.",
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }

@@ -1,8 +1,8 @@
 # OctoFHIR IG Publisher
 
-`igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and checking R4 JSON examples offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
+`igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and building R4 JSON packages offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
 
-**Development preview.** The current milestone covers input discovery and example validation. Keep the HL7 Publisher for building packages, rendering sites and publishing releases. Java-style build commands are intentionally rejected until their outputs are supported.
+**Development preview.** The R4 build writes a development package and QA. The compatibility target is the offline, generation-disabled clinic workflow. Keep the HL7 Publisher for production QA, site generation and release publication.
 
 ## Try the clinic guide
 
@@ -33,8 +33,28 @@ igpub check fixtures/consumer --package-dir /path/to/unpacked/package --json
 
 A completed check returns 0 when there are no reported errors and 1 for reported errors. Invalid arguments and failures to run a check return 2. An inventory error stops validation. Check the scope and the number of checked examples before using results in CI.
 
+## Build a development package
+
+Use a local FHIR cache. For the clinic example, the builder reads Patient and Identifier snapshots from `hl7.fhir.r4.core#4.0.1/package/` under the cache root. The default cache is `~/.fhir/packages`. Nothing is fetched or installed by `igpub`.
+
+```sh
+igpub build fixtures/r4 --package-cache-folder "$HOME/.fhir/packages" --json
+igpub -ig fixtures/r4 -generation-off -no-sushi -tx n/a -no-network
+```
+
+Both commands write `output/package.tgz`, `package.manifest.json`, `qa.json`, `qa.txt` and `qa.html` inside the guide. The archive includes the IG, definitions, examples, JSON and SQLite indexes, canonical paths, validation counts and OperationOutcomes. Packages carry `notForPublication: true`. Set `SOURCE_DATE_EPOCH` to a Unix timestamp for repeatable builds.
+
+| Command | Clean QA | Completed with resource errors | Build or argument failure |
+| --- | ---: | ---: | ---: |
+| `igpub build` | 0 | 1 | 2 |
+| `igpub -ig PROJECT -generation-off` | 0 | 0 | 2 |
+
+The clinic producer intentionally has two invalid examples. In Java compatibility mode, inspect `qa.json` before accepting a build. The observed `-no-errors` behavior for these resource errors also returns 0. For strict error gating use `igpub build`.
+
+- Supply explicit dependencies as `--package-dir DIR` or cache them under `name#version/package`. The Java-style cache option is `-package-cache-folder DIR`. Only `-tx n/a` is supported.
+- The build uses existing JSON, including pre-generated FSH resources with `--no-sushi`. It never executes project scripts. Refresh generated inputs before building.
+- Use a clean project copy for each publisher. Builds lock their output, stage new files and publish `qa.json` last. A failed build after acquiring managed output replaces old results with an exception report. Conflicting unmanaged output and concurrent writers are refused. Always check process status before reading QA.
+
 ## Scope
 
-This is an independent implementation. A passing check covers the selected examples only. The CLI does not compile FSH, generate snapshots, validate every conformance artifact, run remote terminology checks or produce publication QA. Only flat JSON resource directories are supported. Generated inputs must be refreshed by the author.
-
-See [compatibility milestones](docs/compatibility.md) and the [HL7 reference project](https://github.com/HL7/fhir-ig-publisher).
+Only flat R4 JSON resource directories are supported. Snapshot expansion covers the tested constraint profiles, inherited cardinalities and named identifier slices with fixed systems. Other differential patterns need independent verification. Native FSH, template execution, remote terminology, warning suppressions, link checks and site artifacts remain outside this build. See the [Java interoperability test and known differences](docs/compatibility.md) and the [HL7 reference project](https://github.com/HL7/fhir-ig-publisher).
