@@ -1,0 +1,329 @@
+//! Generation-off checks for examples and legacy ignoreWarnings.txt locations.
+use crate::{
+    Issue,
+    project::{Declaration, Project, Resource, read_json},
+};
+use anyhow::{Result, ensure};
+use serde_json::Value;
+use std::{collections::BTreeSet, fs, path::Path};
+
+fn warning(file: &str, code: &str, path: String, message: String) -> Issue {
+    Issue {
+        file: file.into(),
+        severity: "warning",
+        code: code.into(),
+        path,
+        message,
+    }
+}
+
+fn inspect_example(
+    data: &Value,
+    path: &str,
+    file: &str,
+    no_narrative: &BTreeSet<&str>,
+    systems: &BTreeSet<String>,
+    issues: &mut Vec<Issue>,
+) {
+    let Some(kind) = data["resourceType"].as_str() else {
+        return;
+    };
+    let id = data["id"].as_str().unwrap_or_default();
+    if !matches!(kind, "Bundle" | "Binary" | "Parameters")
+        && data.pointer("/text/div").is_none()
+        && (no_narrative.contains(format!("{kind}/*").as_str())
+            || no_narrative.contains(format!("{kind}/{id}").as_str()))
+    {
+        issues.push(warning(
+            file,
+            "dom-6",
+            path.into(),
+            "No narrative is present and narrative generation is disabled for this resource."
+                .into(),
+        ));
+    }
+    if let Some(entries) = data["entry"].as_array().filter(|_| kind == "Bundle") {
+        for (i, entry) in entries.iter().enumerate() {
+            let child = &entry["resource"];
+            let (Some(ty), Some(id)) = (child["resourceType"].as_str(), child["id"].as_str())
+            else {
+                continue;
+            };
+            inspect_example(
+                child,
+                &format!("{path}.entry[{i}].resource/*{ty}/{id}*/"),
+                file,
+                no_narrative,
+                systems,
+                issues,
+            );
+        }
+    }
+    for (i, coding) in data
+        .pointer("/code/coding")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if let Some(system) = coding["system"].as_str()
+            && !systems.contains(system)
+        {
+            issues.push(warning(
+                file,
+                "unavailable-code-system",
+                format!("{path}.code.coding[{i}].system"),
+                format!("No local definition for {system}. Code membership is unknown."),
+            ));
+        }
+    }
+    extension_urls(data, path, file, issues);
+}
+
+fn extension_urls(data: &Value, path: &str, file: &str, issues: &mut Vec<Issue>) {
+    for (i, e) in data["extension"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let path = format!("{path}.extension[{i}]");
+        if let Some(url) = e["valueUrl"].as_str().filter(|v| v.starts_with("data:")) {
+            issues.push(warning(
+                file,
+                "inline-url",
+                format!("{path}.value.ofType(url)"),
+                format!("No definition could be found for URL value '{url}'"),
+            ));
+        }
+        extension_urls(e, &path, file, issues);
+    }
+}
+
+pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
+    let mut systems = deps
+        .iter()
+        .chain(p.resources.values())
+        .filter(|r| r.data["resourceType"] == "CodeSystem")
+        .filter_map(|r| r.data["url"].as_str().map(str::to_owned))
+        .collect::<BTreeSet<_>>();
+    let core = cache.join("hl7.fhir.r4.core#4.0.1/package/.index.json");
+    if core.is_file() && !core.is_symlink() {
+        let index = read_json(&core)?;
+        for row in index["files"].as_array().into_iter().flatten() {
+            if row["resourceType"] == "CodeSystem"
+                && let Some(url) = row["url"].as_str()
+            {
+                systems.insert(url.into());
+            }
+        }
+    }
+    let definition = &p.guide["definition"];
+    let no_narrative = definition["parameter"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["code"] == "no-narrative")
+        .filter_map(|v| v["value"].as_str())
+        .collect();
+    for (key, r) in &p.resources {
+        if matches!(p.declared.get(key), Some(Declaration::Example(_)))
+            || r.file.contains("/examples/")
+        {
+            inspect_example(
+                &r.data,
+                r.data["resourceType"].as_str().unwrap_or_default(),
+                &r.file,
+                &no_narrative,
+                &systems,
+                &mut p.report.issues,
+            );
+        }
+    }
+    for item in definition["resource"].as_array().into_iter().flatten() {
+        if let Some(key) = item.pointer("/reference/reference").and_then(Value::as_str)
+            && matches!(p.declared.get(key), Some(Declaration::Example(_)))
+            && let Some(res) = p.resources.get(key)
+            && item.get("description").is_none()
+            && res.data.get("description").is_none()
+        {
+            p.report.issues.push(warning(
+                &res.file,
+                "missing-description",
+                key.into(),
+                format!("No description for example {key} in the guide or resource."),
+            ));
+        }
+    }
+    if !systems.contains("urn:ietf:bcp:47") {
+        p.report.issues.push(warning(
+            &p.report.guide,
+            "unavailable-language-system",
+            "ImplementationGuide.language".into(),
+            "The guide language cannot be checked against BCP 47 without its code system.".into(),
+        ));
+    }
+    Ok(())
+}
+
+// Use full locations for legacy diagnostics. A rule for one array element
+// must never suppress the same warning on its siblings.
+fn matches(issue: &Issue, key: &str, line: &str) -> bool {
+    if issue.severity == "error" {
+        return false;
+    }
+    let Some(body) = line.strip_prefix(if issue.severity == "warning" {
+        "WARNING: "
+    } else {
+        "INFORMATION: "
+    }) else {
+        return false;
+    };
+    if issue.code == "missing-description" {
+        return body.starts_with(&format!("Unable to find ImplementationGuide.definition.resource.description for the resource {key}. "));
+    }
+    if issue.code == "indirect-example" {
+        return body
+            == format!(
+                "{}: The Implementation Guide contains no explicitly linked examples for this profile",
+                issue.path
+            );
+    }
+    let Some(text) = body.strip_prefix(&format!("{key}: {}: ", issue.path)) else {
+        return false;
+    };
+    match issue.code.as_str() {
+        "dom-6" => text.starts_with("Constraint failed: dom-6: "),
+        "unavailable-code-system" => text
+            .strip_prefix("A definition for CodeSystem '")
+            .and_then(|s| s.split_once("' could not be found"))
+            .is_some_and(|(system, _)| {
+                issue
+                    .message
+                    .starts_with(&format!("No local definition for {system}. "))
+            }),
+        "hl7-terminology-url" => {
+            text.starts_with("Most code systems defined in HL7 IGs will need to move to THO ")
+        }
+        _ => text == issue.message,
+    }
+}
+
+pub fn suppress(p: &mut Project, root: &Path) -> Result<Vec<Issue>> {
+    let path = root.join("input/ignoreWarnings.txt");
+    if !path.is_file() {
+        return Ok(vec![]);
+    }
+    ensure!(
+        path.canonicalize()?.starts_with(root),
+        "ignoreWarnings.txt escapes project"
+    );
+    let text = fs::read_to_string(path)?;
+    let rules: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| s.starts_with("WARNING: ") || s.starts_with("INFORMATION: "))
+        .collect();
+    let mut suppressed = vec![];
+    let guide = format!(
+        "ImplementationGuide/{}",
+        p.guide["id"].as_str().unwrap_or_default()
+    );
+    for issue in std::mem::take(&mut p.report.issues) {
+        let key = p
+            .resources
+            .iter()
+            .find(|(_, res)| res.file == issue.file)
+            .map_or(guide.as_str(), |(k, _)| k.as_str());
+        if rules.iter().any(|line| matches(&issue, key, line)) {
+            suppressed.push(issue);
+        } else {
+            p.report.issues.push(issue);
+        }
+    }
+    Ok(suppressed)
+}
+
+// Only recommend stable patch/minor updates already present in this R4 cache.
+// A different installed version never substitutes for the requested dependency.
+fn release(s: &str) -> Option<[u32; 3]> {
+    let mut parts = s.split('.');
+    let v = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(v)
+}
+
+pub fn dependency_age(p: &mut Project, cache: &Path, today: chrono::NaiveDate) {
+    let Some(limit) = today.checked_sub_months(chrono::Months::new(3)) else {
+        return;
+    };
+    if p.report.dependencies.is_empty() {
+        return;
+    }
+    let Ok(dirs) = fs::read_dir(cache) else {
+        return;
+    };
+    let ids: Vec<_> = dirs
+        .flatten()
+        .filter_map(|d| d.file_name().into_string().ok())
+        .collect();
+    for (i, id) in p.report.dependencies.iter().enumerate() {
+        let Some((name, version)) = id.split_once('#') else {
+            continue;
+        };
+        let Some(current) = release(version) else {
+            continue;
+        };
+        let manifest = |id: &str| -> Option<Value> {
+            let path = cache.join(id).join("package/package.json");
+            if path.is_symlink() {
+                return None;
+            }
+            let m = read_json(&path).ok()?;
+            (m["name"] == name && m["version"] == id.split_once('#')?.1).then_some(m)
+        };
+        let Some(installed) = manifest(id) else {
+            continue;
+        };
+        let Some(date) = installed["date"]
+            .as_str()
+            .and_then(|s| s.get(..8))
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y%m%d").ok())
+        else {
+            continue;
+        };
+        if date >= limit {
+            continue;
+        }
+        let newer = ids
+            .iter()
+            .filter_map(|candidate| {
+                let (other, v) = candidate.split_once('#')?;
+                if other != name {
+                    return None;
+                }
+                let next = release(v)?;
+                if next[0] != current[0] || next <= current {
+                    return None;
+                }
+                manifest(candidate)?["fhirVersions"]
+                    .as_array()?
+                    .contains(&Value::from("4.0.1"))
+                    .then_some((next, v))
+            })
+            .max();
+        if let Some((_, v)) = newer {
+            p.report.issues.push(warning(
+                &p.report.guide,
+                "older-dependency",
+                format!("ImplementationGuide.dependsOn[{i}]"),
+                format!(
+                    "{id} was released on {date}. A newer R4 version ({v}) is available locally."
+                ),
+            ));
+        }
+    }
+}

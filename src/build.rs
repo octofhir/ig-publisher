@@ -49,14 +49,17 @@ fn prepare(out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn qa(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
+fn qa(p: &Project, out: &Path, now: DateTime<Utc>, suppressed: &[crate::Issue]) -> Result<()> {
     let r = &p.report;
     let ig = &p.guide;
-    let data = json!({"tool":TOOL,"package-id":ig["packageId"],"ig-ver":ig["version"],"version":"4.0.1",
-        "url":ig["url"],"name":ig["name"],"title":ig["title"],"description":ig["description"],"status":ig["status"],
+    let mut data = json!({"tool":TOOL,"package-id":ig["packageId"],"ig-ver":ig["version"],"version":"4.0.1",
+        "url":ig["url"],"name":ig["name"],"title":ig["title"],"description":ig["description"].as_str().unwrap_or_default(),"status":ig["status"],
         "date":now.to_rfc2822(),"dateISO8601":now.to_rfc3339(),"errs":r.error_count(),
-        "warnings":r.issues.len()-r.error_count(),"hints":0,"broken-links":0,"suppressed-hints":0,"suppressed-warnings":0,
+        "warnings":r.count("warning"),"hints":r.count("information"),"broken-links":0,"suppressed-hints":suppressed.iter().filter(|i|i.severity=="information").count(),"suppressed-warnings":suppressed.iter().filter(|i|i.severity=="warning").count(),"suppressed":suppressed,
         "scope":r.scope,"checked":r.checked,"issues":r.issues});
+    if let Some(date) = ig.get("date") {
+        data["ig-date"] = date.clone();
+    }
     fs::write(out.join("qa.json"), serde_json::to_vec_pretty(&data)?)?;
     let text = format!("{TOOL} | {}\n{r}", now.to_rfc3339());
     fs::write(out.join("qa.txt"), &text)?;
@@ -91,19 +94,27 @@ async fn generate(
     );
     p.report.scope =
         "R4 JSON resources and guide (offline, no template scripts, external TX or link checks)";
-    let deps = validation::load_dependencies(packages, &p.report.dependencies, Some(cache))?;
-    validation::run(&mut p, &deps, true).await?;
-    validation::publication_checks(&mut p);
-    p.report.issues.sort();
-    snapshot::expand(&mut p, &deps, cache)?;
     let now = match std::env::var("SOURCE_DATE_EPOCH") {
         Ok(epoch) => {
             DateTime::from_timestamp(epoch.parse()?, 0).context("invalid SOURCE_DATE_EPOCH")?
         }
         Err(_) => Utc::now(),
     };
+    package::inherit_metadata(&mut p, now);
+    let deps = validation::load_dependencies(packages, &p, Some(cache))?;
+    validation::run(&mut p, &deps, true).await?;
+    validation::publication_checks(&mut p);
+    crate::qa::metadata(&mut p, &deps);
+    crate::messages::check(&mut p, &deps, cache)?;
+    if packages.is_empty() {
+        crate::messages::dependency_age(&mut p, cache, now.date_naive());
+    }
+    snapshot::expand(&mut p, &deps, cache)?;
+    crate::canonical::apply(&mut p, &deps, cache)?;
+    p.report.issues.sort();
     package::write(&p, out, now)?;
-    qa(&p, out, now)?;
+    let suppressed = crate::messages::suppress(&mut p, root)?;
+    qa(&p, out, now, &suppressed)?;
     Ok(p.report)
 }
 

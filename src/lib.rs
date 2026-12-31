@@ -1,7 +1,10 @@
 //! Offline FHIR R4 guide discovery, validation and packaging.
 mod build;
+mod canonical;
+mod messages;
 mod package;
 mod project;
+mod qa;
 mod snapshot;
 mod validation;
 
@@ -37,8 +40,14 @@ pub struct Issue {
     pub message: String,
 }
 impl Report {
+    pub fn count(&self, severity: &str) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == severity)
+            .count()
+    }
     pub fn error_count(&self) -> usize {
-        self.issues.iter().filter(|i| i.severity == "error").count()
+        self.count("error")
     }
     fn error(&mut self, file: &str, code: &str, message: impl Into<String>) {
         self.issues.push(Issue {
@@ -77,11 +86,12 @@ impl fmt::Display for Report {
         }
         writeln!(
             f,
-            "{} · {} checked, {} errors, {} warnings",
+            "{} · {} checked, {} errors, {} warnings, {} hints",
             self.scope,
             self.checked,
             self.error_count(),
-            self.issues.len() - self.error_count()
+            self.count("warning"),
+            self.count("information")
         )
     }
 }
@@ -100,7 +110,7 @@ pub async fn check(path: &Path, packages: &[PathBuf]) -> Result<Report> {
     );
     project.report.scope = "R4 JSON examples (offline, no templates or external TX)";
     if project.report.error_count() == 0 {
-        let deps = validation::load_dependencies(packages, &project.report.dependencies, None)?;
+        let deps = validation::load_dependencies(packages, &project, None)?;
         validation::run(&mut project, &deps, false).await?;
     }
     project.report.issues.sort();

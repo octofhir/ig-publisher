@@ -53,9 +53,40 @@ The fast Rust tests use a small synthetic core for offline CI. The Java test req
 
 ### Boundaries of the comparison
 
-The native producer validates the source guide and resources, warns about missing terminology OIDs and profiles without direct examples, and checks the supported differential merges. Its clinic QA has two errors, three warnings and zero hints. Java reports two errors, four warnings and six hints. The extra Java warning concerns unavailable BCP 47 terminology for `en`. Native QA does not reproduce Java informational messages, suppression handling, template lifecycle or link checks. A zero in an unsupported category conveys no coverage.
+The native clinic producer reports two errors, four warnings and three hints. Java reports two errors, four warnings and six hints. The native checks include missing terminology OIDs, profile example coverage and the availability of the language code system. The native build does not execute the Java template lifecycle or check links.
 
-The packaged guide defaults to English with the pinned base template. Its implicit dependencies are HL7 Terminology R4 7.6.0 and Extensions R4 5.4.1 unless overridden. Only explicit local dependencies participate in native validation. The offline package contains canonical page mappings for consumers. No HTML site is rendered. The Java-style switch subset is documented in the [CLI guide](../README.md#build-a-development-package).
+## SMART App Launch 2.2.0
+
+The [pinned SMART source](https://github.com/HL7/smart-app-launch/tree/3aea9cc057629a437e1fefda433660aed60abc80) has 19 R4 JSON resources including the IG, six constraint profiles and seven examples. The [runner](../scripts/smart.py) exports the tracked inputs from Git, pins the SMART template's parent to `hl7.fhir.template#2.2.0` in both copies, and never runs the repository's launcher. Java uses the pinned parent templates. Native builds run without template scripts. Both use `-generation-off -no-sushi -tx n/a -no-network`.
+
+Use a trusted FHIR cache containing the exact directories in `SUPPORT`, including the eight `PACKAGES` from the clinic runner. The comparison needs Git, Python 3.12+ with SQLite deserialization, the pinned JAR and a new work directory. The runner keeps separate Java homes and all output artifacts for inspection.
+
+```sh
+cargo build --locked
+git clone https://github.com/HL7/smart-app-launch.git /tmp/smart-source
+python3 scripts/smart.py --source /tmp/smart-source --jar /path/to/publisher.jar --cache "$HOME/.fhir/packages" --work /tmp/smart-comparison
+```
+
+Publisher 3.0.12 failed on the page tree with `NoSuchFileException` for `temp/pages/_includes/en/toc.xml`. The runner creates the missing temporary directory after Java starts. It leaves the page tree in place. The original scenario uses every authored resource unchanged.
+
+| Input | Java errors | Native errors | Warnings each | Java hints | Native hints |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 5 | 5 | 16 | 20 | 17 |
+| Negative control | 8 | 8 | 17 | 20 | 17 |
+| Corrected control | 0 | 0 | 16 | 19 | 17 |
+
+- Both publishers flag `laboratory` in `Bundle/example1` against `organization-type` 2.0.1 and missing OIDs on one CodeSystem and three ValueSets. OID checks contribute to publication QA separately from resource validation inside the archive.
+- The negative control adds a second `Basic.code.coding`, removes the required launch URL input on one Task and supplies a string in place of a URL on another. The corrected control starts from the original, uses `prov` instead of `laboratory` and adds four synthetic UUID-derived OIDs. These edits are for the test copies only.
+- The comparison checks the 25 archive paths, JSON index and 12 SQLite rows, package metadata except build time and local URL, 31 canonical mappings, 26 page targets and the validation summary for all 19 resources. It checks 342 ordered snapshot rows across six profiles, including ids, paths, cardinalities, slices, fixed values, patterns, type and profile restrictions, binding strength and ValueSet references.
+- The QA checks compare errors, warnings and suppression counts. Both suppressed 24 warnings and three hints. Java also reports informational messages on the Common Languages binding, a deprecated extension and, for the uncorrected organization code, an unmatched open slice. Text, narrative, tooling extensions and the full contents of OperationOutcomes are outside the equality checks.
+
+### Offline behavior
+
+The resolver follows canonical references through version 2 package indexes, falling back to directory scans for unindexed packages. A selected extension definition takes precedence over the embedded R4 extension of the same canonical. Competing package definitions are rejected when referenced. Direct package coordinates still have to match exactly. With `pin-multiples`, the builder consults available indexes on dependency chains to qualify competing references. Supply definitions needed from transitive packages explicitly.
+
+Missing terminology OIDs are errors for HL7 and FHIR guides and warnings otherwise. The check follows the [Publisher 3.0.12 OID rule](https://github.com/HL7/fhir-ig-publisher/blob/3.0.12/org.hl7.fhir.publisher.core/src/main/java/org/hl7/fhir/igtools/publisher/PublisherProcessor.java#L782-L795). Old dependency warnings use a three-month threshold and newer stable same-major R4 releases available in the build cache. Counts can change with the date and available packages.
+
+The package validation summary records resource findings before suppression. Native QA keeps the suppressed findings under `suppressed`. Supported rules include selected Java messages with exact resource and array locations, narrative recommendations, example descriptions and terminology diagnostics. Suppressions never hide errors. Wildcard matching and the full Java ruleset remain unverified.
 
 ### Reproduction note for a site build
 

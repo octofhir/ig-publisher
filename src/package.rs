@@ -68,6 +68,86 @@ pub fn token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
 }
 
+// Defaults apply to canonical definitions only. An example can itself be a
+// conformance resource, and its authored content must remain intact.
+pub fn inherit_metadata(project: &mut Project, now: DateTime<Utc>) {
+    let guide = &project.guide;
+    for (key, r) in &mut project.resources {
+        if matches!(project.declared.get(key), Some(Declaration::Example(_)))
+            || r.file.contains("/examples/")
+        {
+            continue;
+        }
+        let resource = &mut r.data;
+        if !matches!(
+            resource["resourceType"].as_str(),
+            Some(
+                "ActivityDefinition"
+                    | "CapabilityStatement"
+                    | "ChargeItemDefinition"
+                    | "CodeSystem"
+                    | "CompartmentDefinition"
+                    | "ConceptMap"
+                    | "EffectEvidenceSynthesis"
+                    | "EventDefinition"
+                    | "Evidence"
+                    | "EvidenceVariable"
+                    | "ExampleScenario"
+                    | "GraphDefinition"
+                    | "ImplementationGuide"
+                    | "Library"
+                    | "Measure"
+                    | "MessageDefinition"
+                    | "OperationDefinition"
+                    | "PlanDefinition"
+                    | "Questionnaire"
+                    | "ResearchDefinition"
+                    | "ResearchElementDefinition"
+                    | "RiskEvidenceSynthesis"
+                    | "SearchParameter"
+                    | "StructureDefinition"
+                    | "StructureMap"
+                    | "TerminologyCapabilities"
+                    | "TestScript"
+                    | "ValueSet"
+            )
+        ) {
+            continue;
+        }
+        for field in ["version", "publisher", "contact", "jurisdiction"] {
+            if resource.get(field).is_none()
+                && let Some(default) = guide.get(field)
+            {
+                resource[field] = default.clone();
+            }
+        }
+        if resource.get("date").is_none() {
+            resource["date"] = json!(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+    }
+}
+
+fn maintainers(ig: &Value) -> Vec<Value> {
+    let mut result = vec![];
+    for contact in ig["contact"].as_array().into_iter().flatten() {
+        let mut entry = json!({});
+        if let Some(name) = contact["name"].as_str() {
+            entry["name"] = json!(name);
+        }
+        for point in contact["telecom"].as_array().into_iter().flatten() {
+            if let Some(system @ ("url" | "email")) = point["system"].as_str()
+                && let Some(value) = point["value"].as_str()
+            {
+                entry[system] = json!(value);
+            }
+        }
+        if entry != json!({}) {
+            result.push(entry);
+        }
+    }
+    result
+}
+
 fn metadata(ig: &Value, date: &str) -> Result<Value> {
     let name = ig["packageId"].as_str().context("missing packageId")?;
     let version = ig["version"].as_str().context("missing version")?;
@@ -106,6 +186,15 @@ fn metadata(ig: &Value, date: &str) -> Result<Value> {
         "url":canonical,"title":ig.get("title").unwrap_or(&ig["name"]),"description":ig["description"],
         "fhirVersions":["4.0.1"],"dependencies":deps,"author":ig["publisher"],
         "directories":{"lib":"package","example":"examples"}});
+    let contacts = maintainers(ig);
+    if !contacts.is_empty() {
+        manifest["maintainers"] = json!(contacts);
+    }
+    if let Some(coding) = ig.pointer("/jurisdiction/0/coding/0")
+        && let (Some(system), Some(code)) = (coding["system"].as_str(), coding["code"].as_str())
+    {
+        manifest["jurisdiction"] = json!(format!("{system}#{code}"));
+    }
     manifest
         .as_object_mut()
         .unwrap()
@@ -117,8 +206,16 @@ fn metadata(ig: &Value, date: &str) -> Result<Value> {
 // Only the emitted guide changes. Authored inputs stay untouched.
 fn packaged_guide(p: &Project) -> Result<Value> {
     let mut guide = p.guide.clone();
-    if p.report.template == "fhir2.base.template#1.1.1" && guide["language"].is_null() {
-        guide["language"] = json!("en");
+    if guide["language"].is_null() {
+        let language = guide
+            .pointer("/definition/parameter")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|param| param["code"] == "i18n-default-lang")
+            .and_then(|param| param["value"].as_str())
+            .unwrap_or("en");
+        guide["language"] = json!(language);
     }
     if guide["dependsOn"].is_null() {
         guide["dependsOn"] = json!([])
@@ -159,11 +256,16 @@ pub fn write(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
     let mut paths = json!({});
     let mut summary = json!({});
     let mut entries = vec![];
-    let inputs = p.resources.iter().map(|(key, r)| {
-        let example = matches!(p.declared.get(key), Some(Declaration::Example(_)))
-            || (!p.declared.contains_key(key) && r.file.contains("/examples/"));
-        (&r.data, &r.file, example)
-    });
+    let mut inputs: Vec<_> = p
+        .resources
+        .iter()
+        .map(|(key, r)| {
+            let example = matches!(p.declared.get(key), Some(Declaration::Example(_)))
+                || (!p.declared.contains_key(key) && r.file.contains("/examples/"));
+            (&r.data, &r.file, example)
+        })
+        .collect();
+    inputs.sort_by_key(|(_, file, _)| *file);
     for (r, file, example) in std::iter::once((ig, &p.report.guide, false)).chain(inputs) {
         let kind = r["resourceType"].as_str().context("missing resourceType")?;
         let id = r["id"].as_str().context("missing id")?;
@@ -206,7 +308,12 @@ pub fn write(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
         }
         let mut issues = vec![];
         let mut errors = 0;
-        for issue in p.report.issues.iter().filter(|i| i.file == *file) {
+        // Publisher-level OID checks and informational hints are not resource errors.
+        for issue in p.report.issues.iter().filter(|i| {
+            i.file == *file
+                && !matches!(i.code.as_str(), "missing-oid" | "missing-description")
+                && i.severity != "information"
+        }) {
             errors += usize::from(issue.severity == "error");
             let code = if issue.severity == "warning" {
                 "business-rule"
@@ -232,10 +339,22 @@ pub fn write(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
             );
         }
     }
+    let mut targets = std::collections::BTreeSet::from(["searchform.html"]);
+    let mut pages = Vec::new();
+    if let Some(page) = ig.pointer("/definition/page") {
+        pages.push(page);
+        targets.insert("artifacts.html");
+    }
+    while let Some(page) = pages.pop() {
+        if let Some(url) = page["nameUrl"].as_str() {
+            targets.insert(url);
+        }
+        pages.extend(page["page"].as_array().into_iter().flatten());
+    }
     archive.json("other/spec.internals",&json!({"npm-name":ig["packageId"],"ig-version":"4.0.1",
         "tool-version":env!("CARGO_PKG_VERSION"),"tool-build":"igpub","webUrl":canonical,
         "date":now.format("%Y-%m-%d").to_string(),"date-time":now.format("%Y%m%d%H%M%S%z").to_string(),
-        "paths":paths,"pages":{},"targets":[],"images":[]}))?;
+        "paths":paths,"pages":{},"targets":targets,"images":[]}))?;
     archive.json("other/validation-summary.json", &summary)?;
     let mut bundle =
         json!({"resourceType":"Bundle","type":"collection","timestamp":now.to_rfc3339()});
@@ -246,10 +365,14 @@ pub fn write(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
     archive.json(".index.json", &json!({"index-version":2,"files":files}))?;
     archive.bytes(".index.db", &index_db(out, &files)?)?;
     archive.0.into_inner()?.finish()?.sync_all()?;
+    let mut summary =
+        json!({"name":ig["packageId"],"version":ig["version"],"fhirVersion":["4.0.1"],"date":date});
+    if let Some(jurisdiction) = manifest.get("jurisdiction") {
+        summary["jurisdiction"] = jurisdiction.clone();
+    }
     fs::write(
         out.join("package.manifest.json"),
-        serde_json::to_vec_pretty(&json!({
-        "name":ig["packageId"],"version":ig["version"],"fhirVersion":["4.0.1"],"date":date}))?,
+        serde_json::to_vec_pretty(&summary)?,
     )?;
     Ok(())
 }

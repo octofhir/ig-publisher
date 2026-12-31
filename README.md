@@ -2,7 +2,7 @@
 
 `igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and building R4 JSON packages offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
 
-**Development preview.** The R4 build writes a development package and QA. The compatibility target is the offline, generation-disabled clinic workflow. Keep the HL7 Publisher for production QA, site generation and release publication.
+**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures and [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220). Keep the HL7 Publisher for production QA, site generation and release publication.
 
 ## Try the clinic guide
 
@@ -57,4 +57,4 @@ The clinic producer intentionally has two invalid examples. In Java compatibilit
 
 ## Scope
 
-Only flat R4 JSON resource directories are supported. Snapshot expansion covers the tested constraint profiles, inherited cardinalities and named identifier slices with fixed systems. Other differential patterns need independent verification. Native FSH, template execution, remote terminology, warning suppressions, link checks and site artifacts remain outside this build. See the [Java interoperability test and known differences](docs/compatibility.md) and the [HL7 reference project](https://github.com/HL7/fhir-ig-publisher).
+Only flat R4 JSON resource directories are supported. Snapshot tests cover inherited cardinalities, identifier and backbone slices, choice restrictions and typed Bundle entries. The build reads selected location-specific suppressions from `input/ignoreWarnings.txt` and records them in `qa.json`. Other differential patterns and suppression formats need independent verification. Native FSH, template execution, remote terminology, link checks and site artifacts remain outside this build. See the [Java interoperability test and known differences](docs/compatibility.md) and the [HL7 reference project](https://github.com/HL7/fhir-ig-publisher).

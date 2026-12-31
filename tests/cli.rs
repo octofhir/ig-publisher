@@ -318,12 +318,12 @@ fn package_contract_and_consumer() {
     assert_eq!(summary["Patient/missing-date"]["errors"], 1);
     assert_eq!(summary["Patient/missing-local"]["errors"], 1);
     let outcomes = read(dir.join("other/validation-oo.json"));
-    assert_eq!(outcomes["entry"].as_array().unwrap().len(), 5);
-    assert_eq!(qa["warnings"], 3);
+    assert_eq!(outcomes["entry"].as_array().unwrap().len(), 4);
+    assert_eq!(qa["warnings"], 4);
     assert_eq!(summary["StructureDefinition/dated-patient"]["warnings"], 1);
     assert_eq!(summary["StructureDefinition/clinic-patient"]["warnings"], 0);
-    assert_eq!(summary["ValueSet/ward"]["warnings"], 1);
-    assert_eq!(summary["CodeSystem/ward"]["warnings"], 1);
+    assert_eq!(summary["ValueSet/ward"]["warnings"], 0);
+    assert_eq!(summary["CodeSystem/ward"]["warnings"], 0);
     let spec = read(dir.join("other/spec.internals"));
     assert_eq!(
         spec["paths"][format!("{}|0.1.0", sd["url"].as_str().unwrap())],
@@ -434,4 +434,131 @@ fn refuses_output_symlinks() {
     std::os::unix::fs::symlink(other.path(), project.path().join("output")).unwrap();
     run(project.path(), "build", &[], 2);
     assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn publication_uses_guide_defaults_without_rewriting_sources() {
+    let project = fixture("r4");
+    let cache = core_cache();
+    let dir = project.path();
+    let definition = dir.join("input/resources/StructureDefinition-dated-patient.json");
+    edit(definition.clone(), |r| {
+        r.as_object_mut().unwrap().remove("version");
+        r["publisher"] = json!("Original");
+    });
+    edit(
+        dir.join("input/ImplementationGuide-example.clinic.json"),
+        |ig| {
+            ig["url"] = json!("http://hl7.org/fhir/test/ImplementationGuide/example.clinic");
+            ig["jurisdiction"] =
+                json!([{"coding":[{"system":"https://example.org/country","code":"001"}]}]);
+            ig["contact"] = json!([{"name":"Clinic","telecom":[{"system":"email","value":"editor@example.org"}]}]);
+            ig["definition"]["page"] = json!({"nameUrl":"toc.html","title":"Contents","generation":"html","page":[{"nameUrl":"index.html","title":"Start","generation":"markdown"}]});
+            ig["definition"]["parameter"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"code":"no-narrative","value":"Patient/*"}));
+        },
+    );
+    edit(dir.join("input/resources/CodeSystem-ward.json"), |r| {
+        r["identifier"] = json!([{"use":"old","value":"urn:oid:1.2.3"}])
+    });
+    edit(dir.join("input/resources/ValueSet-ward.json"), |r| {
+        r["identifier"] = json!([{"value":"urn:oid:1.2.4"}])
+    });
+    fs::write(dir.join("input/ignoreWarnings.txt"),"== Suppressed Messages ==\nWARNING: Patient/both: Patient: Constraint failed: dom-6: missing text\nERROR: CodeSystem/ward: identifier: HL7 terminology resources require an OID.\n").unwrap();
+    run(
+        dir,
+        "build",
+        &["--package-cache-folder", cache.path().to_str().unwrap()],
+        1,
+    );
+    let output = dir.join("output");
+    let qa = read(output.join("qa.json"));
+    assert_eq!(qa["suppressed-warnings"], 1);
+    assert_eq!(qa["suppressed"][0]["code"], "dom-6");
+    let oid_errors = qa["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["severity"] == "error" && v["code"] == "missing-oid")
+        .count();
+    assert_eq!(oid_errors, 1);
+    assert_eq!(
+        read(output.join("package.manifest.json"))["jurisdiction"],
+        "https://example.org/country#001"
+    );
+    let dest = tempdir().unwrap();
+    let gz = flate2::read::GzDecoder::new(fs::File::open(output.join("package.tgz")).unwrap());
+    tar::Archive::new(gz).unpack(dest.path()).unwrap();
+    let package = dest.path().join("package");
+    let sd = read(package.join("StructureDefinition-dated-patient.json"));
+    assert_eq!(sd["version"], "0.1.0");
+    assert_eq!(sd["publisher"], "Original");
+    assert!(read(definition).get("version").is_none());
+    assert!(
+        read(package.join("examples/Patient-both.json"))
+            .get("version")
+            .is_none()
+    );
+    assert_eq!(
+        read(package.join("package.json"))["maintainers"][0]["email"],
+        "editor@example.org"
+    );
+    let summary = read(package.join("other/validation-summary.json"));
+    assert_eq!(summary["CodeSystem/ward"]["errors"], 0);
+    assert_eq!(summary["Patient/both"]["warnings"], 1);
+    let spec = read(package.join("other/spec.internals"));
+    assert!(
+        spec["targets"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("index.html"))
+    );
+    assert_eq!(
+        spec["paths"][format!("{}|0.1.0", sd["url"].as_str().unwrap())],
+        "StructureDefinition-dated-patient.html"
+    );
+}
+
+#[test]
+fn indexed_package_follows_references_and_rejects_conflicts() {
+    let project = fixture("consumer");
+    let pkg = tempdir().unwrap();
+    let src = Path::new("fixtures/r4/input/resources");
+    let mut rows = vec![];
+    for name in ["clinic-patient", "dated-patient"] {
+        let file = format!("StructureDefinition-{name}.json");
+        let data = read(src.join(&file));
+        fs::copy(src.join(&file), pkg.path().join(&file)).unwrap();
+        rows.push(json!({"resourceType":"StructureDefinition","url":data["url"],"filename":file}));
+    }
+    rows.push(json!({"resourceType":"StructureDefinition","url":"https://example.org/unreferenced","filename":"unrelated.json"}));
+    let index = pkg.path().join(".index.json");
+    fs::write(&index, json!({"index-version":2,"files":rows}).to_string()).unwrap();
+    fs::write(
+        pkg.path().join("package.json"),
+        r#"{"name":"example.clinic","version":"0.1.0"}"#,
+    )
+    .unwrap();
+    let args = ["--package-dir", pkg.path().to_str().unwrap()];
+    run(project.path(), "check", &args, 0);
+    edit(index.clone(), |j| j["files"][2] = j["files"][1].clone());
+    let error = run(project.path(), "check", &args, 2);
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous profile")
+    );
+    edit(index, |j| {
+        j["files"][2]["filename"] = json!("../escape.json")
+    });
+    let error = run(project.path(), "check", &args, 2);
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsafe index filename")
+    );
 }

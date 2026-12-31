@@ -18,9 +18,11 @@ use std::{
 
 pub(crate) fn load_dependencies(
     dirs: &[PathBuf],
-    required: &[String],
+    project: &Project,
     cache: Option<&Path>,
 ) -> Result<Vec<Resource>> {
+    let required = &project.report.dependencies;
+    let mut indexed = BTreeMap::<String, Vec<(PathBuf, String)>>::new();
     let mut loaded = BTreeSet::new();
     let mut defs = vec![];
     // Prefer explicitly supplied packages, then fill missing exact versions from the build cache.
@@ -71,6 +73,37 @@ pub(crate) fn load_dependencies(
                 "{id} does not declare FHIR R4 4.0.1"
             );
         }
+        // Most package resources are unrelated to the guide. Read a v2 index
+        // first, then follow canonical references across all direct packages.
+        let index_path = dir.join(".index.json");
+        if index_path.try_exists()? {
+            ensure!(
+                index_path.canonicalize()?.starts_with(&dir),
+                "index escapes package {id}"
+            );
+            let index = read_json(&index_path)?;
+            if index["index-version"] == 2 {
+                for row in index["files"].as_array().context("invalid package index")? {
+                    if !matches!(
+                        row["resourceType"].as_str(),
+                        Some("StructureDefinition" | "ValueSet" | "CodeSystem")
+                    ) {
+                        continue;
+                    }
+                    let url = row["url"].as_str().context("missing indexed canonical")?;
+                    let name = row["filename"].as_str().context("missing index filename")?;
+                    ensure!(
+                        name.ends_with(".json") && !name.contains(['/', '\\', ':']),
+                        "unsafe index filename {name}"
+                    );
+                    indexed
+                        .entry(url.into())
+                        .or_default()
+                        .push((dir.clone(), format!("{id}/{name}")));
+                }
+                continue;
+            }
+        }
         let mut paths = fs::read_dir(&dir)?
             .map(|entry| entry.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -108,7 +141,46 @@ pub(crate) fn load_dependencies(
         "supply --package-dir for {}",
         missing.join(", ")
     );
+    let mut pending = BTreeSet::new();
+    for value in std::iter::once(&project.guide)
+        .chain(project.resources.values().chain(&defs).map(|r| &r.data))
+    {
+        collect_canonicals(value, &mut pending);
+    }
+    while let Some(url) = pending.pop_first() {
+        for (dir, file) in indexed.remove(&url).unwrap_or_default() {
+            let (_, name) = file.rsplit_once('/').context("invalid file path")?;
+            let path = dir
+                .join(name)
+                .canonicalize()
+                .with_context(|| format!("opening {file}"))?;
+            ensure!(path.starts_with(&dir), "file escapes package: {file}");
+            let data = read_json(&path)?;
+            ensure!(data["url"] == url, "stale index for {file}");
+            collect_canonicals(&data, &mut pending);
+            defs.push(Resource { file, data });
+        }
+    }
     Ok(defs)
+}
+
+fn collect_canonicals(v: &Value, refs: &mut BTreeSet<String>) {
+    match v {
+        Value::String(s) if s.contains(':') => {
+            refs.insert(s.split(['|', '#']).next().unwrap_or_default().to_owned());
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_canonicals(item, refs)
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_canonicals(item, refs)
+            }
+        }
+        _ => {}
+    }
 }
 
 fn profile_keys<'a>(resource: &'a Value, declared: Option<&'a str>) -> Result<BTreeSet<&'a str>> {
@@ -127,7 +199,13 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
     let mut provider = InMemorySchemaProvider::new();
     let mut types = BTreeMap::new();
     let mut bases = BTreeMap::new();
+    let mut embedded_extensions = BTreeSet::new();
     for (name, schema) in &schemas {
+        if schema.type_name == "Extension"
+            && schema.url != "http://hl7.org/fhir/StructureDefinition/Extension"
+        {
+            embedded_extensions.insert(schema.url.clone());
+        }
         let shared = Arc::new(schema.clone());
         for key in [
             name.clone(),
@@ -138,8 +216,9 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
             types.insert(key, name.clone());
         }
     }
+    let mut interfaces = octofhir_fhirschema::StructureInterfaces::default();
     let mut terms = LocalTerminology::default();
-    for resource in deps.iter().chain(project.resources.values()) {
+    for (n, resource) in deps.iter().chain(project.resources.values()).enumerate() {
         let r = &resource.data;
         let kind = r["resourceType"].as_str().unwrap_or_default();
         if matches!(kind, "CodeSystem" | "ValueSet") {
@@ -148,6 +227,7 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
         if kind != "StructureDefinition" {
             continue;
         }
+        interfaces.register(r);
         let file = &resource.file;
         let url = r["url"]
             .as_str()
@@ -156,7 +236,14 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
             url.contains(':') && !url.contains('|'),
             "{file}: invalid canonical {url}"
         );
-        ensure!(!provider.has_schema(url), "{file}: ambiguous profile {url}");
+        let packaged_extension = n < deps.len()
+            && r["type"] == "Extension"
+            && r["derivation"] == "constraint"
+            && embedded_extensions.contains(url);
+        ensure!(
+            !provider.has_schema(url) || (packaged_extension && !bases.contains_key(url)),
+            "{file}: ambiguous profile {url}"
+        );
         let target = r["type"]
             .as_str()
             .with_context(|| format!("{file}: missing type"))?;
@@ -195,6 +282,7 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
         .await
         .map_err(|e| anyhow::anyhow!("FHIRPath: {e}"))?;
     let validator = FhirValidator::new_with_fhirpath(Arc::new(provider), Arc::new(engine))
+        .with_structure_interfaces(interfaces)
         .with_core_release(FhirVersion::R4)
         .with_core_codings(FhirVersion::R4, false)
         .with_local_terminology(Arc::new(terms));
@@ -262,6 +350,7 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
             }
         }
     }
+    crate::qa::group_errors(&mut project.report.issues);
     if !all && project.report.checked == 0 && project.report.error_count() == 0 {
         bail!("no JSON examples found to check");
     }
@@ -271,6 +360,7 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
 /// Offline publication checks, independent of per-instance validation.
 pub(crate) fn publication_checks(project: &mut Project) {
     let mut examples = BTreeSet::new();
+    let mut indirect = BTreeSet::new();
     for (key, res) in &project.resources {
         let declared = match project.declared.get(key) {
             Some(Declaration::Example(url)) => url.as_deref(),
@@ -278,64 +368,55 @@ pub(crate) fn publication_checks(project: &mut Project) {
             _ => continue,
         };
         if let Ok(keys) = profile_keys(&res.data, declared) {
-            examples.extend(keys);
+            indirect.extend(
+                crate::qa::bundle_profiles(project, &res.data, &keys)
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+            examples.extend(keys.into_iter().map(str::to_owned));
         }
     }
     for (key, res) in &project.resources {
+        let data = &res.data;
         if matches!(project.declared.get(key), Some(Declaration::Example(_)))
             || res.file.contains("/examples/")
+            || data["resourceType"] != "StructureDefinition"
+            || data["kind"] != "resource"
+            || data["derivation"] != "constraint"
+            || data["abstract"] != false
         {
             continue;
         }
-        let data = &res.data;
-        let mut warn = |code: &str, path: &str, message: &str| {
+        let Some(url) = data["url"].as_str() else {
+            continue;
+        };
+        let included = |urls: &BTreeSet<String>| {
+            urls.contains(url)
+                || data["version"]
+                    .as_str()
+                    .is_some_and(|v| urls.contains(&format!("{url}|{v}")))
+        };
+        if !included(&examples) {
+            let (severity, code, message) = if included(&indirect) {
+                (
+                    "information",
+                    "indirect-example",
+                    "Examples occur in a Bundle without a direct link to this profile.",
+                )
+            } else {
+                (
+                    "warning",
+                    "no-profile-example",
+                    "No example declares this profile.",
+                )
+            };
             project.report.issues.push(Issue {
                 file: res.file.clone(),
-                severity: "warning",
+                severity,
                 code: code.into(),
-                path: path.into(),
+                path: format!("StructureDefinition.where(url = '{url}')"),
                 message: message.into(),
-            })
-        };
-        match data["resourceType"].as_str() {
-            Some("CodeSystem" | "ValueSet") => {
-                let has_oid = data["identifier"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|v| {
-                        v["system"] == "urn:ietf:rfc:3986"
-                            && v["value"]
-                                .as_str()
-                                .is_some_and(|s| s.starts_with("urn:oid:"))
-                    });
-                if !has_oid {
-                    warn(
-                        "missing-oid",
-                        "identifier",
-                        "Consider an OID for use in systems that identify terminology by OID.",
-                    );
-                }
-            }
-            Some("StructureDefinition")
-                if data["kind"] == "resource"
-                    && data["derivation"] == "constraint"
-                    && data["abstract"] == false =>
-            {
-                if let Some(url) = data["url"].as_str()
-                    && !examples.contains(url)
-                    && !data["version"]
-                        .as_str()
-                        .is_some_and(|v| examples.contains(format!("{url}|{v}").as_str()))
-                {
-                    warn(
-                        "no-profile-example",
-                        "url",
-                        "No example directly declares this profile.",
-                    );
-                }
-            }
-            _ => {}
+            });
         }
     }
 }
