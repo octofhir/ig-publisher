@@ -29,6 +29,14 @@ fn inspect_example(
         return;
     };
     let id = data["id"].as_str().unwrap_or_default();
+    if data["resourceType"] == "Observation" && data.pointer("/performer/0").is_none() {
+        issues.push(warning(
+            file,
+            "observation-performer",
+            path.into(),
+            "An Observation should normally identify the performer.".into(),
+        ));
+    }
     if !matches!(kind, "Bundle" | "Binary" | "Parameters")
         && data.pointer("/text/div").is_none()
         && (no_narrative.contains(format!("{kind}/*").as_str())
@@ -101,6 +109,7 @@ fn extension_urls(data: &Value, path: &str, file: &str, issues: &mut Vec<Issue>)
 }
 
 pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
+    check_extension_codes(p, deps);
     let mut systems = deps
         .iter()
         .chain(p.resources.values())
@@ -324,6 +333,127 @@ pub fn dependency_age(p: &mut Project, cache: &Path, today: chrono::NaiveDate) {
                     "{id} was released on {date}. A newer R4 version ({v}) is available locally."
                 ),
             ));
+        }
+    }
+}
+
+pub fn menu(p: &mut Project, root: &Path) -> Result<()> {
+    use quick_xml::{Reader, events::Event};
+    for file in ["input/includes/menu.xml", "fsh-generated/includes/menu.xml"] {
+        let path = root.join(file);
+        if !path.is_file() {
+            continue;
+        }
+        ensure!(
+            path.canonicalize()?.starts_with(root),
+            "menu escapes project"
+        );
+        let mut reader = Reader::from_file(path)?;
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "a" => {
+                    let attr = |key: &str, value: &str| {
+                        e.attributes()
+                            .flatten()
+                            .any(|a| a.key.as_ref() == key && a.value.as_ref() == value)
+                    };
+                    if attr("href", "#") && attr("data-toggle", "dropdown") {
+                        p.report.error(
+                            file,
+                            "menu-dropdown",
+                            "Dropdown links must use a page such as menu.html instead of '#'.",
+                        );
+                        return Ok(());
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+    Ok(())
+}
+
+// A code can occur in an expansion even when the referenced release of its
+// CodeSystem is unavailable. Report inability to check that release separately
+// from the schema validator's membership check.
+fn check_extension_codes(project: &mut Project, deps: &[Resource]) {
+    use std::collections::BTreeMap;
+    let mut bindings = BTreeMap::new();
+    let mut expansions = BTreeMap::new();
+    let mut releases = BTreeSet::new();
+    for r in deps.iter().chain(project.resources.values()) {
+        let data = &r.data;
+        let Some(url) = data["url"].as_str() else {
+            continue;
+        };
+        match data["resourceType"].as_str() {
+            Some("StructureDefinition") if data["type"] == "Extension" => {
+                for e in data
+                    .pointer("/differential/element")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if e["path"] == "Extension.value[x]"
+                        && e["binding"]["strength"] == "required"
+                        && let Some(v) = e["binding"]["valueSet"].as_str()
+                    {
+                        bindings.insert(url, v);
+                    }
+                }
+            }
+            Some("ValueSet")
+                if let Some(rows) = data
+                    .pointer("/expansion/contains")
+                    .and_then(Value::as_array) =>
+            {
+                expansions.insert(url, (data["version"].as_str(), rows));
+            }
+            Some("CodeSystem")
+                if data["content"] == "complete"
+                    && let Some(version) = data["version"].as_str() =>
+            {
+                releases.insert((url, version));
+            }
+            _ => {}
+        }
+    }
+    for r in project.resources.values() {
+        for (i, e) in r.data["extension"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let (Some(url), Some(code)) = (e["url"].as_str(), e["valueCode"].as_str()) else {
+                continue;
+            };
+            let Some(&binding) = bindings.get(url) else {
+                continue;
+            };
+            let (vs, version) = binding
+                .split_once('|')
+                .map_or((binding, None), |(u, v)| (u, Some(v)));
+            let Some(&(actual, rows)) = expansions.get(vs) else {
+                continue;
+            };
+            if version.is_some() && version != actual {
+                continue;
+            }
+            let mut found = rows.iter().filter(|row| row["code"] == code);
+            if let Some(row) = found.next()
+                && found.next().is_none()
+                && let (Some(system), Some(release)) =
+                    (row["system"].as_str(), row["version"].as_str())
+                && !releases.contains(&(system, release))
+            {
+                project.report.issues.push(Issue{file:r.file.clone(),severity:"error",code:"unverified-required-code".into(),
+                    path:format!("{}.extension[{i}].value.ofType(code)",r.data["resourceType"].as_str().unwrap_or_default()),
+                    message:format!("Code {code} occurs in {binding}, but its required CodeSystem {system}|{release} cannot be verified offline.")});
+            }
         }
     }
 }

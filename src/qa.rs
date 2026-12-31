@@ -123,6 +123,53 @@ pub fn hl7(ig: &Value) -> bool {
         .is_some_and(|u| matches!(u.host_str(), Some("hl7.org" | "fhir.org")))
 }
 
+pub const WG: &str = "http://hl7.org/fhir/StructureDefinition/structuredefinition-wg";
+pub const STATUS: &str =
+    "http://hl7.org/fhir/StructureDefinition/structuredefinition-standards-status";
+
+fn concept_count(value: &Value) -> u64 {
+    value["concept"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|child| 1 + concept_count(child))
+        .sum()
+}
+
+fn typed_extension_access(expression: &str) -> bool {
+    use octofhir_fhirpath::{ast::ExpressionNode as Node, parser::parse_ast};
+    fn extension(node: &Node) -> bool {
+        match node {
+            Node::Identifier(id) => id.name == "extension",
+            Node::PropertyAccess(p) => p.property == "extension",
+            Node::MethodCall(m) if m.method == "where" => extension(&m.object),
+            Node::MethodCall(m) => m.method == "extension",
+            Node::Filter(f) => extension(&f.base),
+            _ => false,
+        }
+    }
+    matches!(parse_ast(expression),Ok(Node::PropertyAccess(p)) if
+        p.property.strip_prefix("value").is_some_and(|suffix| suffix.starts_with(char::is_uppercase)) && extension(&p.object))
+}
+
+fn coded_filter(system: &str, filter: &Value) -> bool {
+    let property = filter["property"].as_str().unwrap_or_default();
+    match filter["op"].as_str() {
+        Some("is-a" | "descendent-of" | "is-not-a" | "generalizes") => property == "concept",
+        Some("=") if system == "http://loinc.org" => matches!(
+            property,
+            "CLASS"
+                | "SCALE_TYP"
+                | "COMPONENT"
+                | "PROPERTY"
+                | "TIME_ASPCT"
+                | "SYSTEM"
+                | "METHOD_TYP"
+        ),
+        _ => false,
+    }
+}
+
 pub fn metadata(project: &mut Project, deps: &[Resource]) {
     let guide = &project.guide;
     let hl7 = hl7(guide);
@@ -130,6 +177,12 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
         .iter()
         .chain(project.resources.values())
         .filter(|r| r.data["resourceType"] == "CodeSystem")
+        .filter_map(|r| r.data["url"].as_str())
+        .collect::<BTreeSet<_>>();
+    let complete = deps
+        .iter()
+        .chain(project.resources.values())
+        .filter(|r| r.data["resourceType"] == "CodeSystem" && r.data["content"] == "complete")
         .filter_map(|r| r.data["url"].as_str())
         .collect::<BTreeSet<_>>();
     let definitions = project
@@ -150,6 +203,75 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
                 message,
             });
         };
+        let kind = data["resourceType"].as_str().unwrap_or_default();
+        if hl7
+            && guide["packageId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("hl7."))
+            && data["url"].is_string()
+        {
+            let has = |url: &str| {
+                data["extension"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e["url"] == url)
+            };
+            if !has(WG) {
+                issue(
+                    "error",
+                    "missing-wg",
+                    kind.into(),
+                    "An HL7 canonical resource must identify its owning committee.".into(),
+                );
+            }
+            if kind == "ImplementationGuide" {
+                if !has(WG) {
+                    issue(
+                        "error",
+                        "missing-guide-wg",
+                        kind.into(),
+                        "The HL7 guide must explicitly declare the workgroup extension.".into(),
+                    );
+                }
+                if !has(STATUS) {
+                    issue(
+                        "error",
+                        "missing-guide-status",
+                        kind.into(),
+                        "The HL7 guide must explicitly declare its standards status.".into(),
+                    );
+                }
+            }
+        }
+        if kind == "CodeSystem"
+            && data["content"] == "complete"
+            && let Some(count) = data["count"].as_u64()
+        {
+            let actual = concept_count(data);
+            if actual != count {
+                issue(
+                    "error",
+                    "concept-count",
+                    "CodeSystem.count".into(),
+                    format!(
+                        "Expected {count} concepts in this complete CodeSystem, found {actual}."
+                    ),
+                );
+            }
+        }
+        if kind == "SearchParameter"
+            && let Some(expr) = data["expression"].as_str()
+            && typed_extension_access(expr)
+        {
+            issue(
+                "error",
+                "search-choice-path",
+                "SearchParameter.expression".into(),
+                "FHIRPath expressions must use Extension.value and ofType() for typed choices."
+                    .into(),
+            );
+        }
         if data["resourceType"] == "ImplementationGuide"
             && hl7
             && !data["extension"].as_array().into_iter().flatten().any(|e| {
@@ -184,6 +306,28 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
                 .flatten()
                 .enumerate()
             {
+                if let Some(system) = include["system"].as_str()
+                    && !complete.contains(system)
+                {
+                    for (j, filter) in include["filter"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        if coded_filter(system, filter) {
+                            issue(
+                                "error",
+                                "unverified-filter-code",
+                                format!("ValueSet.compose.include[{i}].filter[{j}]"),
+                                format!(
+                                    "Cannot verify filter code {} without a complete local CodeSystem or terminology service for {system}.",
+                                    filter["value"]
+                                ),
+                            );
+                        }
+                    }
+                }
                 if include.get("concept").is_some() {
                     issue(
                         "information",
@@ -307,5 +451,40 @@ mod tests {
             issues.iter().any(|i| i.path == "Task.input[0].valueString"
                 && i.message.contains("Invalid choice type"))
         );
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn choice_path_checks_use_the_parsed_expression() {
+        assert!(typed_extension_access(
+            "Condition.extension.where(url = 'urn:test').valueDateTime"
+        ));
+        assert!(!typed_extension_access(
+            "Condition.extension.where(url = 'urn:test').value.ofType(dateTime)"
+        ));
+        assert!(!typed_extension_access(
+            "'Condition.extension.where(true).valueDateTime'"
+        ));
+    }
+
+    #[test]
+    fn count_nested_concepts_and_distinguish_filter_values() {
+        assert_eq!(
+            concept_count(&json!({"concept":[{"concept":[{},{}]},{}]})),
+            4
+        );
+        assert!(coded_filter(
+            "urn:test",
+            &json!({"property":"concept","op":"is-a"})
+        ));
+        assert!(!coded_filter(
+            "urn:test",
+            &json!({"property":"concept","op":"exists"})
+        ));
     }
 }

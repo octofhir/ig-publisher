@@ -14,7 +14,11 @@ use std::{
 
 const CORE: &str = "hl7.fhir.r4.core#4.0.1";
 
-fn pins(project: &Project, deps: &[Resource], cache: &Path) -> Result<BTreeMap<String, String>> {
+pub fn pins(
+    project: &Project,
+    deps: &[Resource],
+    cache: &Path,
+) -> Result<BTreeMap<String, String>> {
     let multiples = project
         .guide
         .pointer("/definition/parameter")
@@ -73,7 +77,8 @@ fn pins(project: &Project, deps: &[Resource], cache: &Path) -> Result<BTreeMap<S
             let (Some(url), Some(v)) = (row["url"].as_str(), row["version"].as_str()) else {
                 continue;
             };
-            if id == CORE && !selected.contains_key(url) {
+            if id == CORE && url.starts_with("http://hl7.org/fhir/") && !selected.contains_key(url)
+            {
                 pins.insert(url.to_owned(), v.to_owned());
             } else if multiples
                 && let Some(&chosen) = selected.get(url)
@@ -97,7 +102,48 @@ fn pin(value: &mut Value, versions: &BTreeMap<String, String>) -> bool {
     true
 }
 
-pub fn apply(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
+// The reference R4 model qualifies core definitions before applying local
+// differentials. Authored references are only pinned on request.
+pub fn pin_core(sd: &mut Value, versions: &BTreeMap<String, String>) {
+    let base = sd["url"].as_str().unwrap_or_default().to_owned();
+    for part in ["snapshot", "differential"] {
+        for row in sd
+            .pointer_mut(&format!("/{part}/element"))
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(fragment) = row["contentReference"]
+                .as_str()
+                .filter(|s| s.starts_with('#'))
+            {
+                row["contentReference"] = json!(format!("{base}{fragment}"));
+            }
+            if let Some(v) = row.pointer_mut("/binding/valueSet") {
+                pin(v, versions);
+            }
+            for ty in row
+                .get_mut("type")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                for field in ["profile", "targetProfile"] {
+                    for v in ty
+                        .get_mut(field)
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        pin(v, versions);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn apply(p: &mut Project, versions: &BTreeMap<String, String>) -> Result<()> {
     if !p
         .resources
         .values()
@@ -105,7 +151,16 @@ pub fn apply(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    let versions = pins(p, deps, cache)?;
+    let pin_authored = p
+        .guide
+        .pointer("/definition/parameter")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|p| {
+            p["code"] == "pin-canonicals"
+                && matches!(p["value"].as_str(), Some("pin-multiples" | "pin-all"))
+        });
     for r in p.resources.values_mut() {
         if r.data["resourceType"] != "StructureDefinition" {
             continue;
@@ -134,8 +189,11 @@ pub fn apply(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
                         }
                     }
                 }
+                if !pin_authored {
+                    continue;
+                }
                 if let Some(v) = row.pointer_mut("/binding/valueSet") {
-                    pin(v, &versions);
+                    pin(v, versions);
                 }
                 let Some(types) = row.get_mut("type").and_then(Value::as_array_mut) else {
                     continue;
@@ -146,7 +204,7 @@ pub fn apply(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
                             continue;
                         };
                         for (i, v) in urls.iter_mut().enumerate() {
-                            if pin(v, &versions) && field == "profile" {
+                            if pin(v, versions) && field == "profile" {
                                 let path = format!(
                                     "StructureDefinition.{part}.element[{pos}].type[{t}].{field}[{i}]"
                                 );

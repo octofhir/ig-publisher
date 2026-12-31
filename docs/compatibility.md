@@ -80,9 +80,13 @@ Publisher 3.0.12 failed on the page tree with `NoSuchFileException` for `temp/pa
 - The comparison checks the 25 archive paths, JSON index and 12 SQLite rows, package metadata except build time and local URL, 31 canonical mappings, 26 page targets and the validation summary for all 19 resources. It checks 342 ordered snapshot rows across six profiles, including ids, paths, cardinalities, slices, fixed values, patterns, type and profile restrictions, binding strength and ValueSet references.
 - The QA checks compare errors, warnings and suppression counts. Both suppressed 24 warnings and three hints. Java also reports informational messages on the Common Languages binding, a deprecated extension and, for the uncorrected organization code, an unmatched open slice. Text, narrative, tooling extensions and the full contents of OperationOutcomes are outside the equality checks.
 
+## US Core 6.1.0
+
+[US Core comparison and benchmark](us-core.md) covers 393 R4 JSON inputs, 59 profiles and 3,074 snapshot elements. The runner checks both package indexes, differentials, selected snapshot fields and per-resource error counts. It records all remaining warning-count differences.
+
 ### Offline behavior
 
-The resolver follows canonical references through version 2 package indexes, falling back to directory scans for unindexed packages. A selected extension definition takes precedence over the embedded R4 extension of the same canonical. Competing package definitions are rejected when referenced. Direct package coordinates still have to match exactly. With `pin-multiples`, the builder consults available indexes on dependency chains to qualify competing references. Supply definitions needed from transitive packages explicitly.
+The resolver follows canonical references through version 1 and 2 package indexes, falling back to directory scans for unindexed packages. A selected extension definition takes precedence over the embedded R4 extension of the same canonical. Competing package definitions are rejected when referenced. Direct package coordinates still have to match exactly. With `pin-multiples`, the builder consults available indexes on dependency chains to qualify competing references. Supply definitions needed from transitive packages explicitly.
 
 Missing terminology OIDs are errors for HL7 and FHIR guides and warnings otherwise. The check follows the [Publisher 3.0.12 OID rule](https://github.com/HL7/fhir-ig-publisher/blob/3.0.12/org.hl7.fhir.publisher.core/src/main/java/org/hl7/fhir/igtools/publisher/PublisherProcessor.java#L782-L795). Old dependency warnings use a three-month threshold and newer stable same-major R4 releases available in the build cache. Counts can change with the date and available packages.
 

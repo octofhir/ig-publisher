@@ -22,6 +22,7 @@ pub(crate) fn load_dependencies(
     cache: Option<&Path>,
 ) -> Result<Vec<Resource>> {
     let required = &project.report.dependencies;
+    let extensions = "hl7.fhir.uv.extensions.r4#5.4.1".to_owned();
     let mut indexed = BTreeMap::<String, Vec<(PathBuf, String)>>::new();
     let mut loaded = BTreeSet::new();
     let mut defs = vec![];
@@ -38,6 +39,15 @@ pub(crate) fn load_dependencies(
             if dep != "hl7.fhir.r4.core#4.0.1" {
                 queue.push_back((cache.join(dep).join("package"), Some(dep)));
             }
+        }
+        let directory = cache.join(&extensions).join("package");
+        if directory.is_dir()
+            && project.guide["packageId"] != "hl7.fhir.uv.extensions.r4"
+            && !required
+                .iter()
+                .any(|d| d.starts_with("hl7.fhir.uv.extensions.r4#"))
+        {
+            queue.push_back((directory, Some(&extensions)));
         }
     }
     for (dir, expected) in queue {
@@ -82,7 +92,7 @@ pub(crate) fn load_dependencies(
                 "index escapes package {id}"
             );
             let index = read_json(&index_path)?;
-            if index["index-version"] == 2 {
+            if index["index-version"] == 2 || index["index-version"] == 1 {
                 for row in index["files"].as_array().context("invalid package index")? {
                     if !matches!(
                         row["resourceType"].as_str(),
@@ -91,6 +101,14 @@ pub(crate) fn load_dependencies(
                         continue;
                     }
                     let url = row["url"].as_str().context("missing indexed canonical")?;
+                    if id == extensions
+                        && !required.contains(&id)
+                        && (row["type"] != "Extension"
+                            || indexed.contains_key(url)
+                            || defs.iter().any(|r: &Resource| r.data["url"] == url))
+                    {
+                        continue;
+                    }
                     let name = row["filename"].as_str().context("missing index filename")?;
                     ensure!(
                         name.ends_with(".json") && !name.contains(['/', '\\', ':']),

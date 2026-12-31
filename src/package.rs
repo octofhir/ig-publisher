@@ -68,16 +68,20 @@ pub fn token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
 }
 
-// Defaults apply to canonical definitions only. An example can itself be a
-// conformance resource, and its authored content must remain intact.
+// Explicit apply-* parameters also cover canonical resources used as examples.
 pub fn inherit_metadata(project: &mut Project, now: DateTime<Utc>) {
     let guide = &project.guide;
+    let apply = guide
+        .pointer("/definition/parameter")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| p["value"] == "true")
+        .filter_map(|p| p["code"].as_str()?.strip_prefix("apply-"))
+        .collect::<std::collections::BTreeSet<_>>();
     for (key, r) in &mut project.resources {
-        if matches!(project.declared.get(key), Some(Declaration::Example(_)))
-            || r.file.contains("/examples/")
-        {
-            continue;
-        }
+        let example = matches!(project.declared.get(key), Some(Declaration::Example(_)))
+            || r.file.contains("/examples/");
         let resource = &mut r.data;
         if !matches!(
             resource["resourceType"].as_str(),
@@ -114,14 +118,58 @@ pub fn inherit_metadata(project: &mut Project, now: DateTime<Utc>) {
         ) {
             continue;
         }
-        for field in ["version", "publisher", "contact", "jurisdiction"] {
-            if resource.get(field).is_none()
-                && let Some(default) = guide.get(field)
+        if !example {
+            for ext in guide["extension"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| matches!(e["url"].as_str(), Some(crate::qa::WG | crate::qa::STATUS)))
             {
-                resource[field] = default.clone();
+                if resource["extension"].is_null() {
+                    resource["extension"] = json!([]);
+                }
+                if let Some(list) = resource["extension"].as_array_mut()
+                    && !list.iter().any(|e| e["url"] == ext["url"])
+                {
+                    list.push(ext.clone());
+                }
             }
         }
-        if resource.get("date").is_none() {
+        for field in [
+            "version",
+            "publisher",
+            "contact",
+            "jurisdiction",
+            "copyright",
+        ] {
+            if (apply.contains(field)
+                || ((field == "copyright" || !example) && resource.get(field).is_none()))
+                && let Some(default) = guide.get(field)
+            {
+                if field == "copyright"
+                    && matches!(
+                        resource["resourceType"].as_str(),
+                        Some("SearchParameter" | "OperationDefinition")
+                    )
+                {
+                    let kind = resource["resourceType"].as_str().unwrap();
+                    let url = format!(
+                        "http://hl7.org/fhir/5.0/StructureDefinition/extension-{kind}.copyright"
+                    );
+                    if resource["extension"].is_null() {
+                        resource["extension"] = json!([]);
+                    }
+                    if let Some(list) = resource["extension"].as_array_mut()
+                        && !list.iter().any(|e| e["url"] == url)
+                    {
+                        list.push(json!({"url":url,"valueMarkdown":default}));
+                    }
+                } else {
+                    resource[field] = default.clone();
+                }
+            }
+        }
+        if !example && resource.get("date").is_none() {
             resource["date"] = json!(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         }
     }
@@ -288,6 +336,8 @@ pub fn write(p: &Project, out: &Path, now: DateTime<Utc>) -> Result<()> {
             for c in &COLUMNS[1..] {
                 if let Some(s) = r[*c].as_str() {
                     row[*c] = json!(s)
+                } else if let Some(b) = r[*c].as_bool() {
+                    row[*c] = json!(b.to_string())
                 }
             }
             files.push(row);

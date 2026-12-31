@@ -11,15 +11,22 @@ const CORE: &str = "http://hl7.org/fhir/StructureDefinition/";
 
 struct Catalog<'a> {
     core: &'a Path,
+    versions: &'a BTreeMap<String, String>,
     profiles: BTreeMap<String, Value>,
     expanded: BTreeMap<String, Vec<Value>>,
     active: BTreeSet<String>,
 }
 
-pub fn expand(project: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
+pub fn expand(
+    project: &mut Project,
+    deps: &[Resource],
+    cache: &Path,
+    versions: &BTreeMap<String, String>,
+) -> Result<()> {
     let core = cache.join("hl7.fhir.r4.core#4.0.1/package");
     let mut catalog = Catalog {
         core: &core,
+        versions,
         profiles: BTreeMap::new(),
         expanded: BTreeMap::new(),
         active: BTreeSet::new(),
@@ -40,10 +47,23 @@ pub fn expand(project: &mut Project, deps: &[Resource], cache: &Path) -> Result<
         if sd["resourceType"] != "StructureDefinition" {
             continue;
         }
+        if let Some(diff) = sd
+            .pointer_mut("/differential/element")
+            .and_then(Value::as_array_mut)
+            && let Some((root, _)) = diff
+                .first()
+                .and_then(|e| e["path"].as_str())
+                .and_then(|p| p.split_once('.'))
+        {
+            diff.insert(0, json!({"id":root,"path":root}));
+        }
         let url = sd["url"].as_str().context("missing profile url")?;
-        let elements = catalog
+        let mut elements = catalog
             .resolve(url, sd["type"].as_str().context("missing profile type")?)
             .with_context(|| format!("expanding {url}"))?;
+        for row in &mut elements {
+            catalog.profile_rules(row)?;
+        }
         sd["snapshot"] = json!({"element":elements});
     }
     Ok(())
@@ -53,7 +73,92 @@ fn id(element: &Value) -> Result<&str> {
     element["id"].as_str().context("missing element id")
 }
 
+// Some differentials carry stale child ids after renaming a slice. Java
+// rebuilds these from the ordered path and the enclosing sliceName.
+pub fn repair_slice_ids(project: &mut Project) -> Result<()> {
+    for resource in project.resources.values_mut() {
+        let sd = &mut resource.data;
+        if sd["resourceType"] == "StructureDefinition"
+            && let Some(diff) = sd
+                .pointer_mut("/differential/element")
+                .and_then(Value::as_array_mut)
+        {
+            align_slices(diff)?;
+        }
+    }
+    Ok(())
+}
+
+fn align_slices(diff: &mut [Value]) -> Result<()> {
+    let declared = diff
+        .iter()
+        .filter(|e| e["sliceName"].is_string())
+        .map(|e| id(e).map(str::to_owned))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let mut active: Option<(String, String)> = None;
+    for e in diff {
+        let path = e["path"].as_str().context("missing path")?;
+        if let Some(name) = e["sliceName"].as_str() {
+            active = Some((path.to_owned(), format!("{path}:{name}")));
+        } else if let Some((parent, slice)) = &active {
+            if let Some(tail) = path.strip_prefix(&format!("{parent}.")) {
+                if let Some(old) = id(e)?.strip_suffix(&format!(".{tail}"))
+                    && old.starts_with(&format!("{parent}:"))
+                    && !declared.contains(old)
+                {
+                    e["id"] = json!(format!("{slice}.{tail}"));
+                }
+            } else {
+                active = None;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Catalog<'_> {
+    // Single datatype profiles can introduce additional root invariants.
+    // Apply only the differential rules, not every constraint in the type.
+    fn profile_rules(&mut self, row: &mut Value) -> Result<()> {
+        let Some([ty]) = row["type"].as_array().map(Vec::as_slice) else {
+            return Ok(());
+        };
+        let Some([profile]) = ty["profile"].as_array().map(Vec::as_slice) else {
+            return Ok(());
+        };
+        let Some(profile) = profile.as_str() else {
+            return Ok(());
+        };
+        if ty["code"] == "Extension" {
+            return overlay(row, &json!({"condition":["ele-1"]}));
+        }
+        let Some(code) = ty["code"].as_str() else {
+            return Ok(());
+        };
+        let url = profile.split('|').next().unwrap();
+        if !self.profiles.contains_key(url)
+            && url.strip_prefix(CORE).is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+            && self
+                .core
+                .join(format!("StructureDefinition-{}.json", &url[CORE.len()..]))
+                .is_file()
+        {
+            self.resolve(profile, code)?;
+        }
+        if let Some(sd) = self.profiles.get(url)
+            && sd["kind"] == "complex-type"
+            && sd["type"] == code
+            && let Some(root) = sd.pointer("/differential/element/0")
+            && root["path"] == code
+            && root["constraint"].is_array()
+        {
+            overlay(row, &json!({"constraint":root["constraint"]}))?;
+        }
+        Ok(())
+    }
+
     fn resolve(&mut self, canonical: &str, kind: &str) -> Result<Vec<Value>> {
         let (url, version) = canonical
             .split_once('|')
@@ -67,7 +172,7 @@ impl Catalog<'_> {
                 "invalid core name {name}"
             );
             let file = self.core.join(format!("StructureDefinition-{name}.json"));
-            let sd =
+            let mut sd =
                 read_json(&file).context("install hl7.fhir.r4.core#4.0.1 in the package cache")?;
             ensure!(
                 sd["url"] == url
@@ -75,6 +180,31 @@ impl Catalog<'_> {
                     && sd["resourceType"] == "StructureDefinition",
                 "invalid R4 base {url}"
             );
+            crate::canonical::pin_core(&mut sd, self.versions);
+            // Publisher 3.0.12 corrects the R4 vitalsigns day-precision
+            // invariant. Never rewrite an authored constraint with this key.
+            if name == "vitalsigns" {
+                for element in sd
+                    .pointer_mut("/differential/element")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    for rule in element
+                        .get_mut("constraint")
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if rule["key"] == "vs-1"
+                            && rule["expression"] == "($this as dateTime).toString().length() >= 8"
+                        {
+                            rule["expression"] =
+                                json!("$this is dateTime implies $this.toString().length() >= 10");
+                        }
+                    }
+                }
+            }
             self.profiles.insert(url.into(), sd);
         }
         let sd = &self.profiles[url];
@@ -97,11 +227,21 @@ impl Catalog<'_> {
                 .context("missing baseDefinition")?
                 .to_owned();
             let mut elements = self.resolve(&base, kind)?;
+            // Keep a profiled datatype's invariants if the differential
+            // restates its type without the original profile URL.
+            for row in &mut elements {
+                if row.pointer("/type/0/profile/0").is_some()
+                    && row["type"][0]["code"] != "Extension"
+                {
+                    self.profile_rules(row)?;
+                }
+            }
             let mut seen = BTreeSet::new();
             for change in &diff {
                 let key = id(change)?;
                 ensure!(seen.insert(key), "duplicate differential element {key}");
-                self.apply(&mut elements, change)
+                let change = normalize_choices(&mut elements, change)?;
+                self.apply(&mut elements, &change, &base)
                     .with_context(|| format!("applying {key}"))?;
             }
             elements
@@ -120,7 +260,51 @@ impl Catalog<'_> {
         Ok(elements)
     }
 
-    fn apply(&mut self, rows: &mut Vec<Value>, change: &Value) -> Result<()> {
+    fn ensure_entry(&mut self, rows: &mut Vec<Value>, key: &str) -> Result<usize> {
+        if let Some(i) = rows.iter().position(|e| e["id"] == key) {
+            return Ok(i);
+        }
+        ensure!(key.matches('.').count() < 100, "element nesting too deep");
+        // Datatype children are inline only when a differential needs them.
+        let (parent, _) = key.rsplit_once('.').context("unknown root")?;
+        let i = self.ensure_entry(rows, parent)?;
+        let types = rows[i]["type"]
+            .as_array()
+            .context("cannot expand parent type")?;
+        ensure!(types.len() == 1, "unsupported choice expansion");
+        let code = types[0]["code"].as_str().context("unknown datatype")?;
+        let base = types[0]
+            .pointer("/profile/0")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{CORE}{code}"));
+        let children = self.resolve(&base, code)?;
+        let path = rows[i]["path"].as_str().context("missing parent path")?;
+        ensure!(
+            !rows
+                .get(i + 1)
+                .is_some_and(|e| id(e).is_ok_and(|s| s.starts_with(&format!("{parent}.")))),
+            "unknown child {key}"
+        );
+        let mut branch = vec![];
+        for mut child in children.into_iter().skip(1) {
+            let suffix = id(&child)?.strip_prefix(code).context("bad datatype id")?;
+            child["id"] = json!(format!("{parent}{suffix}"));
+            let suffix = child["path"]
+                .as_str()
+                .and_then(|s| s.strip_prefix(code))
+                .context("bad datatype path")?;
+            child["path"] = json!(format!("{path}{suffix}"));
+            branch.push(child);
+        }
+        rows.splice(i + 1..i + 1, branch);
+
+        rows.iter()
+            .position(|e| e["id"] == key)
+            .context("unknown differential element")
+    }
+
+    fn apply(&mut self, rows: &mut Vec<Value>, change: &Value, base: &str) -> Result<()> {
         let key = id(change)?;
         if !rows.iter().any(|e| e["id"] == key) {
             if let Some(name) = change["sliceName"].as_str() {
@@ -131,16 +315,29 @@ impl Catalog<'_> {
                     !name.contains(['/', ':', '.']) && !name.is_empty(),
                     "unsupported reslicing"
                 );
-                let i = rows
-                    .iter()
-                    .position(|e| e["id"] == prefix)
-                    .context("missing slice entry")?;
+                let i = self.ensure_entry(rows, prefix)?;
+                if rows[i]["slicing"].is_null()
+                    && rows[i]
+                        .pointer("/type/0/code")
+                        .is_some_and(|code| code == "Extension")
+                {
+                    rows[i]["slicing"] = json!({"discriminator":[{"type":"value","path":"url"}],"ordered":false,"rules":"open"});
+                }
                 ensure!(
                     rows[i]["slicing"].is_object(),
                     "expected a slicing declaration"
                 );
+                let inherited = &self.expanded[base.split('|').next().unwrap()];
                 let mut slice = rows[i].clone();
+                if let Some(parent) = inherited.iter().find(|e| e["id"] == prefix) {
+                    if let Some(rules) = parent.get("constraint") {
+                        slice["constraint"] = rules.clone();
+                    } else {
+                        slice.as_object_mut().unwrap().remove("constraint");
+                    }
+                }
                 slice.as_object_mut().unwrap().remove("slicing");
+                slice.as_object_mut().unwrap().remove("mustSupport");
                 slice["id"] = json!(key);
                 slice["min"] = json!(0);
                 let mut branch = vec![slice];
@@ -148,7 +345,13 @@ impl Catalog<'_> {
                 while end < rows.len() {
                     let child = id(&rows[end])?;
                     if let Some(suffix) = child.strip_prefix(&format!("{prefix}.")) {
-                        let mut copy = rows[end].clone();
+                        // Children of a slice start from the base definition, before
+                        // sibling differential changes to the unsliced element.
+                        let Some(mut copy) = inherited.iter().find(|e| e["id"] == child).cloned()
+                        else {
+                            end += 1;
+                            continue;
+                        };
                         copy["id"] = json!(format!("{key}.{suffix}"));
                         branch.push(copy);
                     } else if !child.starts_with(&format!("{prefix}:")) {
@@ -158,42 +361,7 @@ impl Catalog<'_> {
                 }
                 rows.splice(end..end, branch);
             } else {
-                // Datatype children are inline only when a differential needs them.
-                let (parent, _) = key.rsplit_once('.').context("unknown root")?;
-                let i = rows
-                    .iter()
-                    .position(|e| e["id"] == parent)
-                    .context("missing parent")?;
-                let types = rows[i]["type"]
-                    .as_array()
-                    .context("cannot expand parent type")?;
-                ensure!(types.len() == 1, "unsupported choice expansion");
-                let code = types[0]["code"].as_str().context("unknown datatype")?;
-                let base = types[0]
-                    .pointer("/profile/0")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("{CORE}{code}"));
-                let children = self.resolve(&base, code)?;
-                let path = rows[i]["path"].as_str().context("missing parent path")?;
-                ensure!(
-                    !rows
-                        .get(i + 1)
-                        .is_some_and(|e| id(e).is_ok_and(|s| s.starts_with(&format!("{parent}.")))),
-                    "unknown child {key}"
-                );
-                let mut branch = vec![];
-                for mut child in children.into_iter().skip(1) {
-                    let suffix = id(&child)?.strip_prefix(code).context("bad datatype id")?;
-                    child["id"] = json!(format!("{parent}{suffix}"));
-                    let suffix = child["path"]
-                        .as_str()
-                        .and_then(|s| s.strip_prefix(code))
-                        .context("bad datatype path")?;
-                    child["path"] = json!(format!("{path}{suffix}"));
-                    branch.push(child);
-                }
-                rows.splice(i + 1..i + 1, branch);
+                self.ensure_entry(rows, key)?;
             }
         }
         let row = rows
@@ -203,6 +371,120 @@ impl Catalog<'_> {
         ensure!(row["path"] == change["path"], "path does not match base");
         overlay(row, change)
     }
+}
+
+// R4 allows a typed choice in the differential (e.g. valueQuantity).
+// In a snapshot the path stays value[x] and the id identifies its type slice.
+fn normalize_choices(rows: &mut Vec<Value>, change: &Value) -> Result<Value> {
+    let mut result = change.clone();
+    let mut key = String::new();
+    let mut path = change["path"]
+        .as_str()
+        .context("missing path")?
+        .split('.')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for (level, part) in id(change)?.split('.').enumerate() {
+        if level != 0 {
+            key.push('.');
+        }
+        let start = key.len();
+        key.push_str(part);
+        if rows.iter().any(|e| e["id"] == key) || part.contains([':', '[']) {
+            continue;
+        }
+        let Some((index, stem)) = rows.iter().enumerate().find_map(|(i, e)| {
+            let stem = e["id"]
+                .as_str()?
+                .strip_suffix("[x]")?
+                .strip_prefix(&key[..start])?;
+            (!stem.contains('.') && part.strip_prefix(stem)?.starts_with(char::is_uppercase))
+                .then_some((i, stem.to_owned()))
+        }) else {
+            continue;
+        };
+        ensure!(
+            path.get(level).map(String::as_str) == Some(part),
+            "choice path mismatch"
+        );
+        let header = &mut rows[index];
+        let prefix = id(header)?.to_owned();
+        let types = header["type"].as_array().context("missing choice types")?;
+        let mut alternatives = Vec::new();
+        for ty in types {
+            let code = ty["code"].as_str().context("missing choice code")?;
+            let mut chars = code.chars();
+            let first = chars
+                .next()
+                .context("empty choice code")?
+                .to_ascii_uppercase();
+            let name = format!("{stem}{first}{}", chars.as_str());
+            alternatives.push((name, ty.clone()));
+        }
+        let chosen = alternatives
+            .iter()
+            .position(|(name, _)| name == part)
+            .context("invalid choice type")?;
+        let ty = alternatives.remove(chosen);
+        alternatives.insert(0, ty);
+        let last = level + 1 == path.len();
+        if last {
+            ensure!(
+                change["type"].is_null()
+                    || change["type"]
+                        .as_array()
+                        .is_some_and(|t| t.len() == 1 && t[0]["code"] == alternatives[0].1["code"]),
+                "choice type mismatch"
+            );
+            result["sliceName"] = json!(part);
+        }
+        if header["slicing"].is_null() {
+            if last && change["min"] == 1 && header["max"] == "1" {
+                header["type"] = json!([alternatives[0].1]);
+                header["min"] = json!(1);
+                alternatives.truncate(1);
+            }
+            header["slicing"] = json!({"discriminator":[{"type":"type","path":"$this"}],"ordered":false,"rules":"closed"});
+            let mut template = header.clone();
+            template.as_object_mut().unwrap().remove("slicing");
+            template["min"] = json!(0);
+            rows.splice(
+                index + 1..index + 1,
+                alternatives.into_iter().map(|(name, ty)| {
+                    let mut slice = template.clone();
+                    slice["id"] = json!(format!("{prefix}:{name}"));
+                    slice["sliceName"] = json!(name);
+                    if !matches!(
+                        ty["code"].as_str(),
+                        Some(
+                            "code"
+                                | "Coding"
+                                | "CodeableConcept"
+                                | "Quantity"
+                                | "Range"
+                                | "string"
+                                | "uri"
+                                | "url"
+                                | "canonical"
+                        )
+                    ) {
+                        slice.as_object_mut().unwrap().remove("binding");
+                    }
+                    slice["type"] = json!([ty]);
+                    slice
+                }),
+            );
+        }
+        key = format!("{prefix}:{part}");
+        ensure!(
+            rows.iter().any(|e| e["id"] == key),
+            "missing type slice {key}"
+        );
+        path[level] = format!("{stem}[x]");
+    }
+    result["id"] = json!(key);
+    result["path"] = json!(path.join("."));
+    Ok(result)
 }
 
 fn maximum(v: &Value) -> Result<u64> {
@@ -217,7 +499,21 @@ fn overlay(row: &mut Value, change: &Value) -> Result<()> {
     let old_min = row["min"].as_u64().context("invalid base min")?;
     let old_max = maximum(&row["max"])?;
     for (field, value) in change.as_object().context("invalid element")? {
-        if field == "constraint" {
+        if matches!(field.as_str(), "slicing" | "binding") && row[field].is_object() {
+            for (k, v) in value.as_object().context("invalid element property")? {
+                row[field][k] = v.clone();
+            }
+        } else if field == "condition" {
+            if row[field].is_null() {
+                row[field] = json!([]);
+            }
+            let list = row[field].as_array_mut().context("invalid conditions")?;
+            for condition in value.as_array().context("invalid condition list")? {
+                if !list.contains(condition) {
+                    list.push(condition.clone());
+                }
+            }
+        } else if field == "constraint" {
             if row[field].is_null() {
                 row[field] = json!([])
             }
@@ -248,4 +544,78 @@ fn overlay(row: &mut Value, change: &Value) -> Result<()> {
         "incompatible cardinality"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choices() -> Vec<Value> {
+        vec![json!({"id":"Observation.component:bp.value[x]",
+            "path":"Observation.component.value[x]","min":0,"max":"1",
+            "type":[{"code":"boolean"},{"code":"Quantity"}],
+            "binding":{"strength":"example","valueSet":"urn:base"}})]
+    }
+
+    #[test]
+    fn typed_children_keep_their_parent_slice_and_generic_path() {
+        let mut rows = choices();
+        let change = json!({"id":"Observation.component:bp.valueQuantity","path":"Observation.component.valueQuantity"});
+        let slice = normalize_choices(&mut rows, &change).unwrap();
+        assert_eq!(
+            slice["id"],
+            "Observation.component:bp.value[x]:valueQuantity"
+        );
+        assert_eq!(rows[0]["slicing"]["rules"], "closed");
+        assert_eq!(rows[1]["binding"]["valueSet"], "urn:base");
+        assert!(rows[2].get("binding").is_none());
+        let child=normalize_choices(&mut rows,&json!({"id":"Observation.component:bp.valueQuantity.code","path":"Observation.component.valueQuantity.code"})).unwrap();
+        assert_eq!(
+            child["id"],
+            "Observation.component:bp.value[x]:valueQuantity.code"
+        );
+        assert_eq!(child["path"], "Observation.component.value[x].code");
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn mandatory_typed_choice_narrows_non_repeating_header() {
+        let mut rows = choices();
+        let mut change = json!({"id":"Observation.component:bp.valueQuantity","path":"Observation.component.valueQuantity","min":1});
+        change["type"] = json!([{"code":"boolean"}]);
+        assert!(normalize_choices(&mut rows, &change).is_err());
+        change["type"] = json!([{"code":"Quantity"}]);
+        normalize_choices(&mut rows, &change).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["min"], 1);
+        assert_eq!(rows[0]["type"], change["type"]);
+        assert!(normalize_choices(&mut rows,&json!({"id":"Observation.component:bp.valueBoolean","path":"Observation.component.valueBoolean"})).is_err());
+    }
+
+    #[test]
+    fn rename_only_undeclared_children_inside_a_slice() {
+        let mut diff = vec![
+            json!({"id":"Extension.extension:a","path":"Extension.extension","sliceName":"a"}),
+            json!({"id":"Extension.extension:old.value[x]","path":"Extension.extension.value[x]"}),
+            json!({"id":"Extension.extension:b.url","path":"Extension.extension.url"}),
+            json!({"id":"Extension.extension:b","path":"Extension.extension","sliceName":"b"}),
+        ];
+        align_slices(&mut diff).unwrap();
+        assert_eq!(diff[1]["id"], "Extension.extension:a.value[x]");
+        assert_eq!(diff[2]["id"], "Extension.extension:b.url");
+    }
+
+    #[test]
+    fn partial_binding_and_new_condition_preserve_inherited_rules() {
+        let mut row = choices().remove(0);
+        row["condition"] = json!(["first"]);
+        overlay(
+            &mut row,
+            &json!({"binding":{"strength":"required"},"condition":["first","second"]}),
+        )
+        .unwrap();
+        assert_eq!(row["binding"]["valueSet"], "urn:base");
+        assert_eq!(row["binding"]["strength"], "required");
+        assert_eq!(row["condition"], json!(["first", "second"]));
+    }
 }

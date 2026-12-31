@@ -101,16 +101,19 @@ async fn generate(
         Err(_) => Utc::now(),
     };
     package::inherit_metadata(&mut p, now);
+    snapshot::repair_slice_ids(&mut p)?;
     let deps = validation::load_dependencies(packages, &p, Some(cache))?;
     validation::run(&mut p, &deps, true).await?;
     validation::publication_checks(&mut p);
     crate::qa::metadata(&mut p, &deps);
     crate::messages::check(&mut p, &deps, cache)?;
+    crate::messages::menu(&mut p, root)?;
     if packages.is_empty() {
         crate::messages::dependency_age(&mut p, cache, now.date_naive());
     }
-    snapshot::expand(&mut p, &deps, cache)?;
-    crate::canonical::apply(&mut p, &deps, cache)?;
+    let versions = crate::canonical::pins(&p, &deps, cache)?;
+    snapshot::expand(&mut p, &deps, cache, &versions)?;
+    crate::canonical::apply(&mut p, &versions)?;
     p.report.issues.sort();
     package::write(&p, out, now)?;
     let suppressed = crate::messages::suppress(&mut p, root)?;

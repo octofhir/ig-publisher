@@ -2,7 +2,7 @@
 
 `igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and building R4 JSON packages offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
 
-**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures and [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220). Keep the HL7 Publisher for production QA, site generation and release publication.
+**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). Keep the HL7 Publisher for production QA, site generation and release publication.
 
 ## Try the clinic guide
 

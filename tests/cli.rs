@@ -543,6 +543,9 @@ fn indexed_package_follows_references_and_rejects_conflicts() {
     .unwrap();
     let args = ["--package-dir", pkg.path().to_str().unwrap()];
     run(project.path(), "check", &args, 0);
+    fs::write(pkg.path().join("unrelated.json"), "malformed unused file").unwrap();
+    edit(index.clone(), |j| j["index-version"] = json!(1));
+    run(project.path(), "check", &args, 0);
     edit(index.clone(), |j| j["files"][2] = j["files"][1].clone());
     let error = run(project.path(), "check", &args, 2);
     assert!(
@@ -560,5 +563,57 @@ fn indexed_package_follows_references_and_rejects_conflicts() {
             .as_str()
             .unwrap()
             .contains("unsafe index filename")
+    );
+}
+
+#[test]
+fn apply_parameters_override_canonical_metadata_and_check_generated_menu() {
+    let project = fixture("r4");
+    let cache = core_cache();
+    let dir = project.path();
+    let sd = dir.join("input/resources/StructureDefinition-dated-patient.json");
+    edit(sd.clone(), |r| {
+        r["version"] = json!("4.0.1");
+        r["publisher"] = json!("Previous");
+    });
+    edit(
+        dir.join("input/ImplementationGuide-example.clinic.json"),
+        |ig| {
+            let params = ig["definition"]["parameter"].as_array_mut().unwrap();
+            for field in ["publisher", "version"] {
+                params.push(json!({"code":format!("apply-{field}"),"value":"true"}));
+            }
+        },
+    );
+    let includes = dir.join("fsh-generated/includes");
+    fs::create_dir_all(&includes).unwrap();
+    fs::write(
+        includes.join("menu.xml"),
+        r##"<ul><a href="#" data-toggle="dropdown">Menu</a></ul>"##,
+    )
+    .unwrap();
+    run(
+        dir,
+        "build",
+        &["--package-cache-folder", cache.path().to_str().unwrap()],
+        1,
+    );
+    let dest = tempdir().unwrap();
+    let gz = flate2::read::GzDecoder::new(fs::File::open(dir.join("output/package.tgz")).unwrap());
+    tar::Archive::new(gz).unpack(dest.path()).unwrap();
+    let packaged = read(
+        dest.path()
+            .join("package/StructureDefinition-dated-patient.json"),
+    );
+    assert_eq!(packaged["version"], "0.1.0");
+    assert_eq!(packaged["publisher"], "Example Clinic");
+    assert_eq!(read(sd)["version"], "4.0.1");
+    let qa = read(dir.join("output/qa.json"));
+    assert!(
+        qa["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "menu-dropdown" && i["severity"] == "error")
     );
 }
