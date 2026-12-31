@@ -21,10 +21,9 @@ pub fn generate(p: &mut Project, cache: &std::path::Path) -> BTreeSet<String> {
         .collect();
     links.generate_one(&mut p.guide, &exclusions);
     for (key, r) in &mut p.resources {
-        let needs_profile =
-            r.data["resourceType"] == "StructureDefinition" && !r.data["text"]["div"].is_string();
+        let needs_narrative = !r.data["text"]["div"].is_string();
         links.generate_one(&mut r.data, &exclusions);
-        if needs_profile && r.data["text"]["div"].is_string() {
+        if needs_narrative && r.data["text"]["div"].is_string() {
             generated.insert(key.clone());
         }
     }

@@ -26,6 +26,14 @@ def clean(body):
     return " ".join(html.unescape(TAG.sub(" ", body)).split())
 
 
+def invariants(snapshot):
+    return sorted(
+        (element["id"], rule["key"], rule["severity"], rule.get("expression", ""))
+        for element in snapshot["element"]
+        for rule in element.get("constraint", [])
+    )
+
+
 def inspect(site,expected_artifacts=392):
     paths = {f.relative_to(site).as_posix() for f in site.rglob("*") if f.is_file()}
     pages = {
@@ -150,11 +158,15 @@ def compare(java, native):
                 }
     profiles = 0
     elements = 0
+    invariant_count = 0
     snapshot_changes = Counter()
     for f in native.glob("StructureDefinition-*.json"):
         sd = json.loads(f.read_bytes())
         expected = [e["id"] for e in sd["snapshot"]["element"]]
         java_elements = r[f.name]["snapshot"]["element"]
+        rules = invariants(r[f.name]["snapshot"])
+        require(rules == invariants(sd["snapshot"]), f"Snapshot invariant mismatch {f}")
+        invariant_count += len(rules)
         require(
             [e["id"] for e in java_elements] == expected,
             f"Snapshot element mismatch {f}",
@@ -263,6 +275,7 @@ def compare(java, native):
         "navigation": navigation,
         "snapshot_field_changes": dict(sorted(snapshot_changes.items())),
         "profiles": profiles,
+        "invariants": invariant_count,
         "elements": elements,
         "archives": archives,
         "java": a,

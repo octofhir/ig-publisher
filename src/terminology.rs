@@ -16,6 +16,7 @@ const ISO: &str = "urn:iso:std:iso:3166";
 
 #[derive(Default)]
 struct Catalog<'a> {
+    canonical_versions: BTreeMap<String, BTreeSet<String>>,
     versions: BTreeMap<String, BTreeSet<String>>,
     external: BTreeSet<String>,
     systems: BTreeSet<String>,
@@ -24,6 +25,9 @@ struct Catalog<'a> {
     vital_codes: BTreeSet<String>,
     pinning: bool,
     statuses: BTreeMap<String, String>,
+    draft_bindings: BTreeSet<(String, String)>,
+    declared_external: BTreeSet<String>,
+    extensible: BTreeMap<String, String>,
     core_bindings: BTreeMap<String, String>,
     format_systems: BTreeSet<String>,
     deprecated: BTreeSet<(&'a str, &'a str)>,
@@ -32,6 +36,23 @@ struct Catalog<'a> {
 fn rows(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
+fn extension_slice<'a>(parent: &'a Value, url: &str) -> Option<&'a str> {
+    let elements = &parent["snapshot"]["element"];
+    let mut matches = rows(elements).filter(|e| {
+        e["path"] == "Extension.extension"
+            && e["sliceName"].is_string()
+            && rows(&e["type"]).any(|ty| {
+                rows(&ty["profile"])
+                    .any(|u| u.as_str().and_then(|s| s.split('|').next()) == Some(url))
+            })
+    });
+    let id = matches.next()?["id"].as_str()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    binding(Some(parent), &format!("{id}.value[x]")).map(|_| id)
+}
+
 fn binding<'a>(sd: Option<&'a Value>, field: &str) -> Option<&'a Value> {
     let elements = &sd?["snapshot"]["element"];
     if let Some(b) = rows(elements)
@@ -42,7 +63,12 @@ fn binding<'a>(sd: Option<&'a Value>, field: &str) -> Option<&'a Value> {
     }
     // A unique typed choice can carry the binding instead of its header.
     let mut bindings = rows(elements)
-        .filter(|e| e["path"] == field && e["sliceName"] == "valueCodeableConcept")
+        .filter(|e| {
+            e["id"]
+                .as_str()
+                .and_then(|id| id.strip_suffix(":valueCodeableConcept"))
+                == Some(field)
+        })
         .filter_map(|e| e.get("binding"));
     let first = bindings.next()?;
     bindings.next().is_none().then_some(first)
@@ -140,6 +166,16 @@ impl<'a> Catalog<'a> {
                 }
             }
             if let Some(version) = row["version"].as_str() {
+                // R4 ships historical copies of THO resources. Only the
+                // terminology packages supply selectable versions for these URLs.
+                if !(matches!(name, "hl7.fhir.r4.core" | "hl7.fhir.r4.examples")
+                    && url.starts_with("http://terminology.hl7.org/"))
+                {
+                    self.canonical_versions
+                        .entry(url.into())
+                        .or_default()
+                        .insert(version.into());
+                }
                 self.versions
                     .entry(url.into())
                     .or_default()
@@ -176,7 +212,7 @@ impl Checks<'_, '_> {
     }
     fn ambiguous(&mut self, path: &str, url: &Value) {
         if let Some(url) = url.as_str()
-            && let Some(versions) = self.catalog.versions.get(url)
+            && let Some(versions) = self.catalog.canonical_versions.get(url)
             && versions.len() > 1
         {
             self.warn(
@@ -199,14 +235,63 @@ impl Checks<'_, '_> {
             && matches!(status.as_str(), "draft" | "retired")
             && self.reported_extensions.insert(url.to_owned())
         {
+            let version = self
+                .catalog
+                .profiles
+                .get(url)
+                .and_then(|sd| sd["version"].as_str())
+                .map(|v| format!("|{v}"))
+                .unwrap_or_default();
             self.hint(
                 "extension-status",
                 path,
-                format!("Referenced extension {url} is {status}."),
+                format!("Referenced extension {url}{version} is {status}."),
             );
         }
     }
     fn definition(&mut self, r: &Value) {
+        if !rows(&r["extension"]).any(|e| e["valueCode"] == "deprecated")
+            && r["description"]
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("deprecated"))
+        {
+            self.hint(
+                "deprecated-description",
+                r["resourceType"].as_str().unwrap_or("Resource"),
+                "The description mentions deprecation but the resource is not retired.".into(),
+            );
+        }
+        if r["resourceType"] == "ConceptMap" {
+            for (i, g) in rows(&r["group"]).enumerate() {
+                let path = format!("ConceptMap.group[{i}]");
+                for k in ["source", "target"] {
+                    if let Some(system) = g[k].as_str()
+                        && self.catalog.external.contains(system)
+                    {
+                        self.warn("unchecked-map-system",&path,format!("Cannot check the map against {system} without terminology services."));
+                    }
+                }
+                let mut owners = BTreeMap::new();
+                for (j, e) in rows(&g["element"]).enumerate() {
+                    for (t, target) in rows(&e["target"]).enumerate() {
+                        if target["equivalence"] == "equivalent"
+                            && target["product"].is_null()
+                            && target["dependsOn"].is_null()
+                            && let (Some(code), Some(source)) =
+                                (target["code"].as_str(), e["code"].as_str())
+                            && let Some(other) = owners.insert(code, source)
+                            && other != source
+                        {
+                            self.warn(
+                                "duplicate-equivalent",
+                                &format!("{path}.element[{j}].target[{t}]"),
+                                format!("Both {source} and {other} map to {code} as equivalent."),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if r["resourceType"] == "StructureDefinition" {
             for part in ["snapshot", "differential"] {
                 for (i, e) in r[part]["element"]
@@ -254,6 +339,21 @@ impl Checks<'_, '_> {
                             self.hint("pattern-discriminator",&format!("{path}.slicing.discriminator[{j}]"),"R5 deprecates pattern discriminators. Consider value with a pattern.".into());
                         }
                     }
+                    if let Some(pattern) = e.get("patternCodeableConcept") {
+                        for (i, c) in rows(&pattern["coding"]).enumerate() {
+                            if let Some(system) = c["system"].as_str()
+                                && self.catalog.declared_external.contains(system)
+                                && !matches!(system, LOINC | UCUM | "http://snomed.info/sct")
+                            {
+                                self.warn("unavailable-code-system",&format!("{path}.pattern.ofType(CodeableConcept).coding[{i}].system"),format!("No local definition for {system}. Code membership is unknown."));
+                            }
+                        }
+                    }
+                    if e["patternQuantity"]["system"] == UCUM
+                        && e["patternQuantity"]["code"].is_string()
+                    {
+                        self.no_content(&format!("{path}.pattern.ofType(Quantity)"), UCUM);
+                    }
                     for field in ["patternCoding", "fixedCoding"] {
                         if e[field]["system"] == LOINC
                             && let Some(code) = e[field]["code"].as_str()
@@ -272,6 +372,17 @@ impl Checks<'_, '_> {
             }
         }
         if r["resourceType"] == "ValueSet" {
+            for (i, inc) in rows(&r["compose"]["exclude"]).enumerate() {
+                if let Some(system) = inc["system"].as_str()
+                    && self.catalog.external.contains(system)
+                {
+                    self.warn(
+                        "external-exclude",
+                        &format!("ValueSet.compose.exclude[{i}]"),
+                        format!("The local CodeSystem {system} has content not-present."),
+                    );
+                }
+            }
             for (i, inc) in r["compose"]["include"]
                 .as_array()
                 .into_iter()
@@ -282,7 +393,10 @@ impl Checks<'_, '_> {
                 let Some(system) = inc["system"].as_str() else {
                     continue;
                 };
-                if inc.get("version").is_none() && !self.catalog.pinning {
+                if !matches!(system, LOINC | UCUM | "http://snomed.info/sct")
+                    && inc.get("version").is_none()
+                    && !self.catalog.pinning
+                {
                     self.ambiguous(&format!("{path}.system"), &inc["system"]);
                 }
                 if !self.catalog.external.contains(system) {
@@ -326,8 +440,8 @@ impl Checks<'_, '_> {
         &mut self,
         v: &Value,
         path: &str,
-        system: &str,
-        code: &str,
+        (system, code): (&str, &str),
+        supported_alternative: bool,
         profile: Option<&Value>,
         element: &str,
     ) {
@@ -348,7 +462,27 @@ impl Checks<'_, '_> {
         let mismatch = catalog.versions.get(system).is_some_and(|versions| {
             version.is_some_and(|v| !v.contains("://") && !versions.contains(v))
         });
-        let failed = mismatch || (system == ISO && catalog.external.contains(system));
+        // Metadata-only systems with no offline validation support. A version
+        // lookup is separate from checking the raw Coding.system definition.
+        let unavailable = catalog.declared_external.contains(system)
+            && !matches!(
+                system,
+                LOINC
+                    | UCUM
+                    | "http://snomed.info/sct"
+                    | "http://www.nlm.nih.gov/research/umls/rxnorm"
+                    | "http://hl7.org/fhir/sid/icd-10-cm"
+            )
+            && !system.starts_with("urn:oid:");
+        let bound_system = bound
+            .and_then(|b| b["valueSet"].as_str())
+            .and_then(|url| catalog.sets.get(url.split('|').next()?))
+            .is_some_and(|set| rows(&set["compose"]["include"]).any(|inc| inc["system"] == system));
+        let failed = mismatch
+            || (unavailable
+                && element.ends_with(".coding")
+                && (bound_system || version.is_some() || element.ends_with(".value[x].coding")))
+            || (system == ISO && catalog.external.contains(system));
         if failed {
             self.warn(
                 "unavailable-code-version",
@@ -360,7 +494,10 @@ impl Checks<'_, '_> {
                 ),
             );
         }
-        if (failed || !catalog.systems.contains(system))
+        if ((unavailable && (!supported_alternative || bound_system))
+            || (failed && !mismatch)
+            || !catalog.systems.contains(system)
+            || (mismatch && v["version"].is_null() && !catalog.declared_external.contains(system)))
             && system != LOINC
             && system != UCUM
             && (!path.contains(".jurisdiction[") || path.starts_with("Questionnaire."))
@@ -384,23 +521,31 @@ impl Checks<'_, '_> {
                 self.no_content(path, system);
             }
         }
-        if system == UCUM && v.get("value").is_some() && !element.ends_with("Duration") {
+        if system == UCUM
+            && v.get("value").is_some()
+            && !element.ends_with("Duration")
+            && !element.ends_with("onsetAge")
+        {
             let rows = profile
                 .and_then(|p| p.pointer("/snapshot/element"))
                 .and_then(Value::as_array);
             let binding = |key: &str| {
-                rows.into_iter()
-                    .flatten()
-                    .any(|e| e["path"] == key && e["binding"]["valueSet"].is_string())
+                rows.into_iter().flatten().any(|e| {
+                    ((e["id"] == key && e["binding"]["strength"] == "required") || e["path"] == key)
+                        && e["binding"]["valueSet"].is_string()
+                })
             };
             let bound = binding(element);
             if bound {
                 self.no_content(path, system);
             }
-            if binding(&format!("{element}.code")) {
+            if binding(&format!("{element}.code"))
+                || (self.vital && element == "Observation.value[x]" && profile.is_none())
+            {
                 self.no_content(&format!("{path}.code"), system);
             }
             if !bound
+                || (element.contains(':') && element.ends_with(".value[x]"))
                 || element.ends_with(".dose[x]")
                 || (element == "Observation.value[x]" && self.vital)
             {
@@ -432,9 +577,9 @@ impl Checks<'_, '_> {
             );
         }
         if rows(codes).any(|c| {
-            c["system"]
-                .as_str()
-                .is_some_and(|s| self.catalog.systems.contains(s))
+            c["system"].as_str().is_some_and(|s| {
+                self.catalog.systems.contains(s) && !self.catalog.declared_external.contains(s)
+            })
         }) {
             for (i, c) in rows(codes).enumerate() {
                 if let Some(s) = c["system"].as_str()
@@ -448,15 +593,74 @@ impl Checks<'_, '_> {
                 }
             }
         }
+        if let Some(sd) = profile
+            && element.ends_with(".category")
+        {
+            for e in rows(&sd["snapshot"]["element"])
+                .filter(|e| e["path"] == element && e["sliceName"].is_string())
+            {
+                if let Some(vs) = e["binding"]["valueSet"]
+                    .as_str()
+                    .and_then(|s| s.split('|').next())
+                    && let Some(set) = self.catalog.sets.get(vs)
+                    && set["status"] == "active"
+                {
+                    for inc in rows(&set["compose"]["include"]) {
+                        if let Some(system) = inc["system"].as_str()
+                            && self
+                                .catalog
+                                .draft_bindings
+                                .contains(&(vs.into(), system.into()))
+                            && rows(codes).any(|code| {
+                                code["system"] == system
+                                    && (inc["concept"].is_null()
+                                        || rows(&inc["concept"]).any(|c| c["code"] == code["code"]))
+                            })
+                        {
+                            self.hint(
+                                "draft-code-system",
+                                path,
+                                format!(
+                                    "Active ValueSet {vs} references draft CodeSystem {system}."
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Some(b) = binding(profile, element)
             && let Some(vs) = b["valueSet"].as_str()
         {
+            if b["strength"] == "preferred"
+                && let Some(set) = self.catalog.sets.get(vs)
+                && rows(codes).next().is_some()
+                && rows(&set["compose"]["include"]).next().is_some()
+                && rows(&set["compose"]["include"]).all(|inc| {
+                    inc["system"].is_string()
+                        && rows(codes)
+                            .all(|c| c["system"].is_string() && c["system"] != inc["system"])
+                })
+            {
+                self.hint(
+                    "preferred-binding",
+                    path,
+                    format!("No coding uses a system included in the preferred value set {vs}."),
+                );
+            }
             let external = rows(codes).any(|c| {
                 c["system"]
                     .as_str()
                     .is_some_and(|s| self.catalog.external.contains(s))
             });
+            let supported = rows(codes).any(supported_coding);
             if external
+                && (supported
+                    || !rows(codes).any(|c| {
+                        c["system"]
+                            .as_str()
+                            .is_some_and(|s| self.catalog.declared_external.contains(s))
+                    }))
                 && !self.catalog.confirmed_coding(vs, codes)
                 && !element.ends_with(".jurisdiction")
                 && !(element.ends_with(".value[x]")
@@ -468,8 +672,28 @@ impl Checks<'_, '_> {
                         })
                     }))
                 && (b["strength"] == "extensible"
-                    || b["strength"] == "required" && element.ends_with(".type"))
+                    || b["strength"] == "required"
+                        && (element.ends_with(".type")
+                            || (supported
+                                && rows(codes).any(|c| c["system"] == "http://snomed.info/sct")
+                                && self.catalog.sets.contains_key(vs)
+                                && !self.catalog.sets[vs]["expansion"].is_object())
+                            || vs.starts_with("http://loinc.org/vs/")
+                            || element.starts_with("Extension.")))
             {
+                // Embedded resources are checked against the base resource as
+                // well as their declared profile. Preserve both distinct bindings.
+                if path.starts_with("Bundle.entry[")
+                    && b["strength"] == "required"
+                    && let Some(base) = self.catalog.extensible.get(element)
+                    && base != vs
+                {
+                    self.hint(
+                        "unconfirmed-binding",
+                        path,
+                        format!("Could not fully verify the coding against {base} offline."),
+                    );
+                }
                 self.hint(
                     "unconfirmed-binding",
                     path,
@@ -504,7 +728,8 @@ impl Checks<'_, '_> {
             }
         }
         if self.vital
-            && matches!(element, "Observation.code" | "Observation.component.code")
+            && (matches!(element, "Observation.code" | "Observation.component.code")
+                || (element.starts_with("Observation.component:") && element.ends_with(".code")))
             && rows(codes).any(|c| c["system"] == LOINC)
         {
             self.hint(
@@ -515,9 +740,26 @@ impl Checks<'_, '_> {
         }
     }
     fn walk(&mut self, v: &Value, path: &str, element: &str, profile: Option<&Value>) {
+        self.visit(v, path, element, profile, false);
+    }
+    fn visit(
+        &mut self,
+        v: &Value,
+        path: &str,
+        element: &str,
+        profile: Option<&Value>,
+        supported_alternative: bool,
+    ) {
         let Some(map) = v.as_object() else { return };
         if let (Some(system), Some(code)) = (v["system"].as_str(), v["code"].as_str()) {
-            self.coding(v, path, system, code, profile, element);
+            self.coding(
+                v,
+                path,
+                (system, code),
+                supported_alternative,
+                profile,
+                element,
+            );
         }
         if path.ends_with(']')
             && let Some(sd) = profile
@@ -646,7 +888,7 @@ impl Checks<'_, '_> {
             }
             let mut part = k.trim_start_matches('_').to_owned();
             let mut field = k.clone();
-            for base in ["value", "dose", "medication"] {
+            for base in ["value", "dose", "medication", "rate"] {
                 if k == "doseAndRate" {
                     break;
                 }
@@ -658,6 +900,7 @@ impl Checks<'_, '_> {
                     field = format!("{base}[x]");
                 }
             }
+            let supported_alternative = k == "coding" && rows(child).any(supported_coding);
             let children = child
                 .as_array()
                 .map(Vec::as_slice)
@@ -689,18 +932,59 @@ impl Checks<'_, '_> {
                     && let Some(url) = item["url"].as_str()
                     && let Some(&sd) = self.catalog.profiles.get(url)
                 {
-                    self.walk(item, &p, "Extension", Some(sd));
+                    // A containing extension can narrow the binding of a
+                    // named child, even if the child has its own canonical.
+                    if element == "Extension"
+                        && let Some(key) = profile.and_then(|parent| extension_slice(parent, url))
+                    {
+                        self.walk(item, &p, key, profile);
+                    } else {
+                        self.walk(item, &p, "Extension", Some(sd));
+                    }
                 } else if k == "extension"
                     && element == "Extension"
                     && let Some(name) = item["url"].as_str()
                 {
                     self.walk(item, &p, &format!("Extension.extension:{name}"), profile);
                 } else if item.is_object() {
-                    self.walk(item, &p, &format!("{element}.{field}"), profile);
+                    let mut key = format!("{element}.{field}");
+                    if let Some(sd) = profile
+                        && child.is_array()
+                        && let Some(code) = item.get("code").filter(|v| v.is_object())
+                    {
+                        let start = format!("{key}:");
+                        if let Some(slice) = rows(&sd["snapshot"]["element"]).find(|e| {
+                            e["id"]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with(&start) && id.ends_with(".code"))
+                                && e.get("patternCodeableConcept").is_some_and(|pattern| {
+                                    crate::publication::contains_pattern(code, pattern)
+                                })
+                        }) {
+                            key = slice["id"]
+                                .as_str()
+                                .unwrap()
+                                .trim_end_matches(".code")
+                                .to_owned();
+                        }
+                    }
+                    self.visit(item, &p, &key, profile, supported_alternative);
                 }
             }
         }
     }
+}
+
+fn supported_coding(coding: &Value) -> bool {
+    matches!(
+        coding["system"].as_str(),
+        Some(
+            LOINC
+                | "http://snomed.info/sct"
+                | "http://www.nlm.nih.gov/research/umls/rxnorm"
+                | "http://hl7.org/fhir/sid/icd-10-cm"
+        )
+    )
 }
 
 fn external_url(s: &str) -> bool {
@@ -751,6 +1035,7 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
         "CodeSystem-narrative-status.json",
         "ValueSet-formatcodes.json",
         "StructureDefinition-PractitionerRole.json",
+        "StructureDefinition-Observation.json",
     ] {
         let path = core.join(file);
         if !path.is_file() || path.is_symlink() {
@@ -766,7 +1051,13 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
             }
         }
         for e in rows(&def["snapshot"]["element"]) {
-            if e["binding"]["strength"] == "preferred"
+            if e["binding"]["strength"] == "extensible"
+                && let (Some(id), Some(vs)) = (e["id"].as_str(), e["binding"]["valueSet"].as_str())
+            {
+                c.extensible.insert(id.into(), vs.into());
+            }
+            if def["type"] == "PractitionerRole"
+                && e["binding"]["strength"] == "preferred"
                 && let (Some(id), Some(vs)) = (e["id"].as_str(), e["binding"]["valueSet"].as_str())
             {
                 c.core_bindings.insert(id.into(), vs.into());
@@ -831,6 +1122,16 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
             }
             Some("CodeSystem") => {
                 c.systems.insert(url.into());
+                if v["content"] == "not-present" {
+                    c.external.insert(url.into());
+                    if p.report
+                        .dependencies
+                        .iter()
+                        .any(|id| r.file.starts_with(&format!("{id}/")))
+                    {
+                        c.declared_external.insert(url.into());
+                    }
+                }
                 if v["content"] == "complete" {
                     c.external.remove(url);
                     deprecated(url, v, &mut c.deprecated);
@@ -840,6 +1141,56 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
                 c.sets.insert(url, v);
             }
             _ => {}
+        }
+    }
+    // An imported set inherits the terminology release specified by its own
+    // package. Keep that provenance even if the guide pins a newer THO.
+    let mut releases = BTreeMap::new();
+    for r in deps
+        .iter()
+        .filter(|r| r.data["resourceType"] == "ValueSet" && r.data["status"] == "active")
+    {
+        let Some((package, _)) = r.file.split_once('/') else {
+            continue;
+        };
+        let Some((name, version)) = package.split_once('#') else {
+            continue;
+        };
+        if !crate::package::token(name) || !crate::package::token(version) {
+            continue;
+        }
+        let release = releases.entry(package).or_insert_with(|| {
+            read_json(&cache.join(package).join("package/package.json"))
+                .ok()
+                .and_then(|m| {
+                    m["dependencies"]["hl7.terminology.r4"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+        });
+        let Some(v) = release.as_deref().filter(|s| crate::package::token(s)) else {
+            continue;
+        };
+        for inc in rows(&r.data["compose"]["include"]) {
+            let Some(system) = inc["system"].as_str() else {
+                continue;
+            };
+            if let Some(id) = system
+                .strip_prefix("http://terminology.hl7.org/CodeSystem/")
+                .filter(|s| crate::package::token(s))
+            {
+                let file = cache.join(format!(
+                    "hl7.terminology.r4#{v}/package/CodeSystem-{id}.json"
+                ));
+                if !file.is_symlink()
+                    && let Ok(cs) = read_json(&file)
+                    && cs["url"] == system
+                    && cs["status"] == "draft"
+                    && let Some(url) = r.data["url"].as_str()
+                {
+                    c.draft_bindings.insert((url.into(), system.into()));
+                }
+            }
         }
     }
     let mut reported_extensions = BTreeSet::new();
@@ -870,6 +1221,28 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nested_extension_uses_unique_parent_slice_and_typed_binding() {
+        let child = json!({"id":"Extension.extension:method","sliceName":"method","path":"Extension.extension","type":[{"code":"Extension","profile":["urn:child|1"]}]});
+        let mut sd = json!({"snapshot":{"element":[child,
+            {"id":"Extension.extension:method.value[x]:valueCodeableConcept","binding":{"strength":"required","valueSet":"urn:methods"}},
+            {"id":"Extension.extension:other.value[x]:valueCodeableConcept","binding":{"valueSet":"urn:other"}}]}});
+        assert_eq!(
+            extension_slice(&sd, "urn:child"),
+            Some("Extension.extension:method")
+        );
+        assert_eq!(
+            binding(Some(&sd), "Extension.extension:method.value[x]").unwrap()["valueSet"],
+            "urn:methods"
+        );
+        assert_eq!(extension_slice(&sd, "urn:missing"), None);
+        sd["snapshot"]["element"]
+            .as_array_mut()
+            .unwrap()
+            .push(child);
+        assert_eq!(extension_slice(&sd, "urn:child"), None);
+    }
 
     #[test]
     fn legacy_code_system_index_uses_local_content() {

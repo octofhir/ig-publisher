@@ -249,6 +249,42 @@ fn collect_canonicals(v: &Value, refs: &mut BTreeSet<String>) {
     }
 }
 
+// Most definitions are large and never referenced as instances. Copy only
+// the exact local targets that can participate in a resolve() discriminator.
+fn slice_targets(
+    resources: &BTreeMap<String, Resource>,
+) -> std::collections::HashMap<String, Arc<Value>> {
+    fn collect<'a>(value: &'a Value, keys: &mut BTreeSet<&'a str>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(reference) = map.get("reference").and_then(Value::as_str) {
+                    keys.insert(reference);
+                }
+                for child in map.values() {
+                    collect(child, keys)
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    collect(child, keys)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut keys = BTreeSet::new();
+    for resource in resources.values() {
+        collect(&resource.data, &mut keys);
+    }
+    keys.into_iter()
+        .filter_map(|key| {
+            resources
+                .get(key)
+                .map(|r| (key.to_owned(), Arc::new(r.data.clone())))
+        })
+        .collect()
+}
+
 fn profile_keys<'a>(resource: &'a Value, declared: Option<&'a str>) -> Result<BTreeSet<&'a str>> {
     let mut urls = BTreeSet::new();
     if let Some(value) = resource.pointer("/meta/profile") {
@@ -349,6 +385,7 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
         .map_err(|e| anyhow::anyhow!("FHIRPath: {e}"))?;
     let engine = Arc::new(engine);
     let validator = FhirValidator::new_with_fhirpath(Arc::new(provider), engine.clone())
+        .with_slice_targets(slice_targets(&project.resources))
         .with_structure_interfaces(interfaces)
         .with_core_release(FhirVersion::R4)
         .with_core_codings(FhirVersion::R4, false)
@@ -539,6 +576,33 @@ pub(crate) fn publication_checks(project: &mut Project) {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn resolve_only_exact_local_references() {
+        let make = |data| Resource {
+            file: "example.json".into(),
+            data,
+        };
+        let resources = BTreeMap::from([
+            (
+                "DiagnosticReport/r".into(),
+                make(
+                    json!({"result":[{"reference":"Observation/a"},{"reference":"https://example.org/Observation/b"},{"reference":"#b"}]}),
+                ),
+            ),
+            (
+                "Observation/a".into(),
+                make(json!({"resourceType":"Observation","id":"a"})),
+            ),
+            (
+                "Observation/b".into(),
+                make(json!({"resourceType":"Observation","id":"b"})),
+            ),
+        ]);
+        let targets = slice_targets(&resources);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets["Observation/a"]["id"], "a");
+    }
+
     #[test]
     fn cached_bases_follow_cycles_once_and_respect_direct_versions() {
         let tmp = tempfile::tempdir().unwrap();

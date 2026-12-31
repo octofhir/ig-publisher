@@ -2,6 +2,8 @@
 
 This offline R4 development build exercises an oncology guide that depends on US Core and Genomics Reporting. The 0.0.1 CLI stopped at the SDC base of US Core QuestionnaireResponse. Version 0.0.2 builds the package, QA and site. Keep the Java Publisher for release validation.
 
+See the [post-0.0.2 comparison](r4-qa.md) for the reference slicing and invariant fixes. The following results describe the 0.0.2 tag.
+
 ## Reproduce
 
 Use Python 3.12+, an unpacked FHIR cache, the [Java Publisher 3.0.12 jar](https://github.com/HL7/fhir-ig-publisher/releases/tag/3.0.12), Java and Jekyll. The measured system used an Apple M1, Corretto 22.0.1 and Jekyll 4.3.4. Run from the repository root with fresh output directories.

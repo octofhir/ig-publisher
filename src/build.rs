@@ -133,7 +133,7 @@ async fn generate(
     let suppressed = crate::messages::suppress(&mut p, root)?;
     if site {
         p.report.scope = "R4 JSON resources, HL7 site via Maki (offline, no external TX)";
-        crate::site::render(&mut p, root, cache, &out.join("site"), now)?;
+        crate::site::render(&mut p, root, cache, &out.join("site"), now, &generated)?;
 
         p.report.issues.sort();
     }

@@ -269,7 +269,7 @@ pub fn check(p: &mut Project, cache: &Path, root: &Path) -> Result<()> {
 
 // In an open slice an unmatched repetition is legal. Only offer a hint
 // when the discriminator can be inspected without running a terminology server.
-fn contains_pattern(value: &Value, pattern: &Value) -> bool {
+pub(crate) fn contains_pattern(value: &Value, pattern: &Value) -> bool {
     match pattern {
         Value::Object(fields) => fields
             .iter()
@@ -324,7 +324,9 @@ pub(super) fn unmatched_slice(
             e.iter()
                 .find(|(name, _)| name.starts_with("pattern") || name.starts_with("fixed"))
         }) {
-            if contains_pattern(candidate, pattern) {
+            if contains_pattern(candidate, pattern)
+                || rows_local(candidate).any(|one| contains_pattern(one, pattern))
+            {
                 return false;
             }
             checked = true;

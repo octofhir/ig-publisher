@@ -9,6 +9,8 @@ pub(crate) struct Links {
     pub(super) local: BTreeMap<String, String>,
     concepts: BTreeMap<(String, String), String>,
     systems: BTreeMap<String, String>,
+    naming_systems: BTreeMap<String, String>,
+    terminology_base: String,
 }
 fn safe(s: &str) -> bool {
     !s.is_empty()
@@ -67,13 +69,44 @@ impl Links {
                 links.local.insert(url.into(), page);
             }
         }
-        if let Ok(idx) = read_json(&cache.join("hl7.terminology.r4#5.0.0/package/.index.json")) {
+        let version = p
+            .report
+            .dependencies
+            .iter()
+            .find_map(|key| key.strip_prefix("hl7.terminology.r4#"))
+            .filter(|v| crate::package::token(v))
+            .unwrap_or("5.0.0");
+        let dir = cache.join(format!("hl7.terminology.r4#{version}/package"));
+        links.terminology_base = format!("http://terminology.hl7.org/{version}");
+        if let Ok(idx) = read_json(&dir.join(".index.json")) {
             for f in idx["files"].as_array().into_iter().flatten() {
                 if f["resourceType"] == "CodeSystem"
                     && let (Some(url), Some(id)) = (f["url"].as_str(), f["id"].as_str())
                     && safe(id)
                 {
                     links.systems.insert(url.into(), id.into());
+                } else if f["resourceType"] == "NamingSystem"
+                    && let Some(id) = f["id"].as_str().filter(|s| safe(s))
+                {
+                    // Resolve IETF identifier namespaces using the selected
+                    // terminology package. Never use the identifier as a URL.
+                    let file = dir.join(format!("NamingSystem-{id}.json"));
+                    if file.is_file()
+                        && !file.is_symlink()
+                        && let Ok(ns) = read_json(&file)
+                        && ns["resourceType"] == "NamingSystem"
+                        && ns["id"] == id
+                    {
+                        for uid in ns["uniqueId"].as_array().into_iter().flatten() {
+                            if uid["type"] == "uri"
+                                && uid["preferred"] == true
+                                && let Some(urn) =
+                                    uid["value"].as_str().filter(|s| s.starts_with("urn:ietf:"))
+                            {
+                                links.naming_systems.insert(urn.into(), id.into());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -110,7 +143,12 @@ impl Links {
             .or_else(|| {
                 self.systems
                     .get(key)
-                    .map(|id| format!("http://terminology.hl7.org/5.0.0/CodeSystem-{id}.html"))
+                    .map(|id| format!("{}/CodeSystem-{id}.html", self.terminology_base))
+            })
+            .or_else(|| {
+                self.naming_systems
+                    .get(key)
+                    .map(|id| format!("{}/NamingSystem-{id}.html", self.terminology_base))
             })
     }
     pub(super) fn concept_id(&self, system: &str, code: &str) -> Option<&str> {
@@ -135,7 +173,7 @@ impl Links {
                 } else if let Some(page) = self.local.get(system) {
                     page.clone()
                 } else if let Some(id) = self.systems.get(system) {
-                    format!("http://terminology.hl7.org/5.0.0/CodeSystem-{id}.html#{id}-{code}")
+                    format!("{}/CodeSystem-{id}.html#{id}-{code}", self.terminology_base)
                 } else {
                     return label;
                 }
@@ -148,6 +186,21 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn naming_system_is_a_fallback_for_identifiers() {
+        let mut links = Links::default();
+        let urn = "urn:ietf:bcp:47";
+        links.naming_systems.insert(urn.into(), "language".into());
+        assert_eq!(
+            links.resolve(urn).as_deref(),
+            Some("/NamingSystem-language.html")
+        );
+        links.systems.insert(urn.into(), "v3-ietf3066".into());
+        assert_eq!(
+            links.resolve(urn).as_deref(),
+            Some("/CodeSystem-v3-ietf3066.html")
+        );
+    }
     #[test]
     fn only_known_targets_are_active() {
         let mut links = Links::default();

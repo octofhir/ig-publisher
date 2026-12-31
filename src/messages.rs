@@ -149,7 +149,11 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
             ));
         }
     }
-    if !systems.contains("urn:ietf:bcp:47") {
+    if !systems.contains("urn:ietf:bcp:47")
+        || deps
+            .iter()
+            .any(|r| r.data["url"] == "urn:ietf:bcp:47" && r.data["content"] == "not-present")
+    {
         p.report.issues.push(warning(
             &p.report.guide,
             "unavailable-language-system",
@@ -178,6 +182,57 @@ fn matches(issue: &Issue, key: &str, line: &str) -> bool {
             return suffix == tail
                 && a.split(", ").collect::<BTreeSet<_>>() == b.split(", ").collect();
         }
+    }
+    // A bare rule applies to every instance of the same diagnostic.
+    if issue.code == "ucum-annotation"
+        && line.starts_with("UCUM Codes that contain human readable annotations like {")
+        && let Some((_, tail)) = line.split_once('{')
+        && let Some((annotation, _)) = tail.split_once('}')
+        && issue.message.contains(&format!("{{{annotation}}}"))
+    {
+        return true;
+    }
+    if issue.code == "unavailable-code-version"
+        && let Some((uri, _)) = issue
+            .message
+            .strip_prefix("Cannot resolve ")
+            .and_then(|s| s.split_once(" at version unspecified."))
+        && line
+            == format!(
+                "A definition for CodeSystem '{uri}' could not be found, so the code cannot be validated"
+            )
+    {
+        return true;
+    }
+    if issue.code == "unavailable-code-system"
+        && let Some(uri) = issue
+            .message
+            .strip_prefix("No local definition for ")
+            .and_then(|s| s.split_once(". Code membership"))
+            .map(|(url, _)| url)
+    {
+        return line
+            == format!(
+                "A definition for CodeSystem '{uri}' could not be found, so the code cannot be validated"
+            )
+            || line
+                == format!(
+                    "WARNING: {key}: {}: A definition for CodeSystem '{uri}' could not be found, so the code cannot be validated",
+                    issue.path
+                );
+    }
+    if issue.code == "extension-status"
+        && let Some(status) = issue
+            .message
+            .strip_prefix("Referenced extension ")
+            .and_then(|s| s.strip_suffix('.'))
+        && let Some((url, state)) = status.split_once(" is ")
+        && let Some(rule) = line
+            .strip_prefix("The extension ")
+            .and_then(|s| s.strip_suffix(&format!(" is {state}")))
+        && rule == url
+    {
+        return true;
     }
     if issue.message == line
         && matches!(
@@ -223,6 +278,10 @@ fn matches(issue: &Issue, key: &str, line: &str) -> bool {
         return false;
     };
     match issue.code.as_str() {
+        "pattern-discriminator" => {
+            text.starts_with("The discriminator type 'pattern' is deprecated in R5+")
+        }
+        "open-slice" => text == issue.message,
         "repeating-pattern" => text.starts_with("The repeating element has a pattern."),
         "dom-6" => text.starts_with("Constraint failed: dom-6: "),
         "unavailable-code-system" => text
@@ -337,7 +396,9 @@ pub fn dependency_age(p: &mut Project, cache: &Path, today: chrono::NaiveDate) {
                     return None;
                 }
                 let next = release(v)?;
-                if next[0] != current[0] || next <= current {
+                if (next[0] != current[0] && !name.starts_with("hl7.terminology."))
+                    || next <= current
+                {
                     return None;
                 }
                 manifest(candidate)?["fhirVersions"]
@@ -361,39 +422,38 @@ pub fn dependency_age(p: &mut Project, cache: &Path, today: chrono::NaiveDate) {
 
 pub fn menu(p: &mut Project, root: &Path) -> Result<()> {
     use quick_xml::{Reader, events::Event};
-    for file in ["input/includes/menu.xml", "fsh-generated/includes/menu.xml"] {
-        let path = root.join(file);
-        if !path.is_file() {
-            continue;
-        }
-        ensure!(
-            path.canonicalize()?.starts_with(root),
-            "menu escapes project"
-        );
-        let mut reader = Reader::from_file(path)?;
-        let mut buf = Vec::new();
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "a" => {
-                    let attr = |key: &str, value: &str| {
-                        e.attributes()
-                            .flatten()
-                            .any(|a| a.key.as_ref() == key && a.value.as_ref() == value)
-                    };
-                    if attr("href", "#") && attr("data-toggle", "dropdown") {
-                        p.report.error(
-                            file,
-                            "menu-dropdown",
-                            "Dropdown links must use a page such as menu.html instead of '#'.",
-                        );
-                        return Ok(());
-                    }
+    let file = "fsh-generated/includes/menu.xml";
+    let path = root.join(file);
+    if !path.is_file() {
+        return Ok(());
+    }
+    ensure!(
+        path.canonicalize()?.starts_with(root),
+        "menu escapes project"
+    );
+    let mut reader = Reader::from_file(path)?;
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "a" => {
+                let attr = |key: &str, value: &str| {
+                    e.attributes()
+                        .flatten()
+                        .any(|a| a.key.as_ref() == key && a.value.as_ref() == value)
+                };
+                if attr("href", "#") && attr("data-toggle", "dropdown") {
+                    p.report.error(
+                        file,
+                        "menu-dropdown",
+                        "Dropdown links must use a page such as menu.html instead of '#'.",
+                    );
+                    return Ok(());
                 }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
             }
-            buf.clear();
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
+        buf.clear();
     }
     Ok(())
 }
@@ -493,6 +553,25 @@ fn check_extension_codes(project: &mut Project, deps: &[Resource]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_terminology_suppression_does_not_hide_an_explicit_version() {
+        let line = "A definition for CodeSystem 'urn:example' could not be found, so the code cannot be validated";
+        let mut issue = warning(
+            "example.json",
+            "unavailable-code-version",
+            "Observation.code".into(),
+            "Cannot resolve urn:example at version unspecified. Available versions {}.".into(),
+        );
+        assert!(matches(&issue, "Observation/o", line));
+        assert!(!matches(
+            &issue,
+            "Observation/o",
+            &line.replace("urn:example", "urn:another")
+        ));
+        issue.message = issue.message.replace("unspecified", "2.0");
+        assert!(!matches(&issue, "Observation/o", line));
+    }
 
     #[test]
     fn suppress_only_matching_types_and_location_and_never_errors() {

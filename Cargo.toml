@@ -23,7 +23,7 @@ flate2 = "1"
 html-escape = "0.3"
 quick-xml = "0.43"
 octofhir-fhirpath = { version = "=0.5.19", default-features = false }
-octofhir-fhirschema = { version = "=0.4.5", default-features = false }
+octofhir-fhirschema = { git = "https://github.com/octofhir/fhirschema-rs.git", rev = "1b1cd4eb0e83cd13f6c2c11541659515b492fd91", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

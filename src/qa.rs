@@ -173,10 +173,40 @@ fn coded_filter(system: &str, filter: &Value) -> bool {
 pub fn metadata(project: &mut Project, deps: &[Resource]) {
     let guide = &project.guide;
     let hl7 = hl7(guide);
+    let auto_oid =
+        crate::site::parameters(guide).any(|(k, v)| k == "auto-oid-root" && !v.is_empty());
+    let mut oids = std::collections::BTreeMap::<&str, BTreeSet<&str>>::new();
+    for r in project
+        .resources
+        .values()
+        .filter(|r| r.data["url"].is_string())
+    {
+        for id in r.data["identifier"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["use"] != "old")
+        {
+            if let Some(oid) = id["value"].as_str().filter(|s| s.starts_with("urn:oid:")) {
+                oids.entry(oid).or_default().insert(&r.file);
+            }
+        }
+    }
+    for (oid, owners) in oids.into_iter().filter(|(_, o)| o.len() > 1) {
+        for file in &owners {
+            project.report.issues.push(Issue {
+                file: (*file).into(),
+                severity: "error",
+                code: "duplicate-oid".into(),
+                path: "Resource".into(),
+                message: format!("OID {oid} is assigned to more than one resource: {owners:?}"),
+            });
+        }
+    }
     let known = deps
         .iter()
         .chain(project.resources.values())
-        .filter(|r| r.data["resourceType"] == "CodeSystem")
+        .filter(|r| r.data["resourceType"] == "CodeSystem" && r.data["content"] != "not-present")
         .filter_map(|r| r.data["url"].as_str())
         .collect::<BTreeSet<_>>();
     let complete = deps
@@ -383,7 +413,7 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
                             .as_str()
                             .is_some_and(|s| s.starts_with("urn:oid:"))
                 });
-            if !has_oid {
+            if !has_oid && !auto_oid {
                 let severity = if matches!(
                     data["resourceType"].as_str(),
                     Some("CodeSystem" | "ValueSet")

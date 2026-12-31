@@ -11,7 +11,7 @@ from reference import require
 from us_core_compare import narratives
 from us_core_render import profile_comparison, qa_compare
 from us_core_semantics import changes, delta, profile_types, xref
-from us_core_site import inspect
+from us_core_site import inspect, invariants
 
 
 def package(out):
@@ -53,6 +53,8 @@ def compare(java, native):
             "java": len(one),
             "native": len(two),
             "ordered": one == two,
+            "invariants": len(invariants(r[f]["snapshot"])),
+            "same_invariants": invariants(r[f]["snapshot"]) == invariants(s[f]["snapshot"]),
             "missing": sorted(set(one) - set(two)),
             "extra": sorted(set(two) - set(one)),
         }
@@ -119,3 +121,12 @@ if __name__ == "__main__":
         "Broken local links",
     )
     require(not result["xref"]["java_only"], "Missing cross-references")
+    require(
+        all(x["same_invariants"] for x in result["snapshots"].values()),
+        "Snapshot invariant key, severity, expression or multiplicity changed",
+    )
+    diagnostics = result["qa"]["non_link"]
+    require(
+        diagnostics["shared"] and not diagnostics["native_only"] and not diagnostics["java_only"],
+        "Non-link diagnostics differ",
+    )

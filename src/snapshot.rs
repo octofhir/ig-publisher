@@ -57,9 +57,11 @@ pub fn expand(
                 .first()
                 .is_some_and(|e| e["id"].is_string() && e["id"] == sd["type"])
         {
+            let mut inherited = elements.clone();
+            correct_vital_signs(&mut inherited, false);
             catalog.expanded.insert(
                 sd["url"].as_str().context("missing profile url")?.into(),
-                elements.clone(),
+                inherited,
             );
         }
     }
@@ -110,6 +112,27 @@ pub fn repair_slice_ids(project: &mut Project) -> Result<()> {
     Ok(())
 }
 
+// Apply the Publisher R4 correction to the declaring core or inherited
+// snapshots before overlaying local differentials, which always take priority.
+fn correct_vital_signs(elements: &mut [Value], core: bool) {
+    for row in elements {
+        for rule in row
+            .get_mut("constraint")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if (core || rule["source"] == "http://hl7.org/fhir/StructureDefinition/vitalsigns")
+                && rule["key"] == "vs-1"
+                && rule["expression"] == "($this as dateTime).toString().length() >= 8"
+            {
+                rule["expression"] =
+                    json!("$this is dateTime implies $this.toString().length() >= 10");
+            }
+        }
+    }
+}
+
 fn align_slices(diff: &mut [Value]) -> Result<()> {
     let declared = diff
         .iter()
@@ -151,7 +174,32 @@ impl Catalog<'_> {
             return Ok(());
         };
         if ty["code"] == "Extension" {
-            return overlay(row, &json!({"condition":["ele-1"]}));
+            let mut rules = json!({"condition":["ele-1"]});
+            let (url, ver) = profile
+                .split_once('|')
+                .map_or((profile, None), |(u, v)| (u, Some(v)));
+            if let Some(sd) = self.profiles.get(url)
+                && sd["type"] == "Extension"
+                && ver.is_none_or(|v| sd["version"] == v)
+                && let Some(root) = sd.pointer("/differential/element/0")
+                && root["path"] == "Extension"
+                && let Some(constraints) = root["constraint"].as_array()
+            {
+                let additional: Vec<_> = constraints
+                    .iter()
+                    .filter(|rule| {
+                        !row["constraint"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|r| r["key"] == rule["key"])
+                    })
+                    .collect();
+                if !additional.is_empty() {
+                    rules["constraint"] = json!(additional);
+                }
+            }
+            return overlay(row, &rules);
         }
         let Some(code) = ty["code"].as_str() else {
             return Ok(());
@@ -214,29 +262,12 @@ impl Catalog<'_> {
                 "invalid R4 base {url}"
             );
             crate::canonical::pin_core(&mut sd, self.versions);
-            // Publisher 3.0.12 corrects the R4 vitalsigns day-precision
-            // invariant. Never rewrite an authored constraint with this key.
-            if name == "vitalsigns" {
-                for element in sd
+            if name == "vitalsigns"
+                && let Some(elements) = sd
                     .pointer_mut("/differential/element")
                     .and_then(Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                {
-                    for rule in element
-                        .get_mut("constraint")
-                        .and_then(Value::as_array_mut)
-                        .into_iter()
-                        .flatten()
-                    {
-                        if rule["key"] == "vs-1"
-                            && rule["expression"] == "($this as dateTime).toString().length() >= 8"
-                        {
-                            rule["expression"] =
-                                json!("$this is dateTime implies $this.toString().length() >= 10");
-                        }
-                    }
-                }
+            {
+                correct_vital_signs(elements, true);
             }
             self.profiles.insert(url.into(), sd);
         }
@@ -623,6 +654,45 @@ fn overlay(row: &mut Value, change: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherit_extension_rules_once_without_overwriting_authored_constraints() {
+        let mut catalog = Catalog {
+            core: Path::new("."),
+            versions: &BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            expanded: BTreeMap::new(),
+            active: BTreeSet::new(),
+        };
+        catalog.profiles.insert("urn:child".into(),json!({"type":"Extension","version":"2","differential":{"element":[{"path":"Extension","constraint":[{"key":"x","expression":"true"},{"key":"y","expression":"false"}]}]}}));
+        let mut e = json!({"min":0,"max":"1","type":[{"code":"Extension","profile":["urn:child|1"]}],"constraint":[{"key":"y","expression":"true"}]});
+        catalog.profile_rules(&mut e).unwrap();
+        assert_eq!(e["constraint"].as_array().unwrap().len(), 1);
+        e["type"][0]["profile"][0] = json!("urn:child|2");
+        catalog.profile_rules(&mut e).unwrap();
+        catalog.profile_rules(&mut e).unwrap();
+        assert_eq!(
+            e["constraint"],
+            json!([{"key":"y","expression":"true"},{"key":"x","expression":"true"}])
+        );
+    }
+
+    #[test]
+    fn vital_signs_erratum_requires_core_provenance() {
+        let mut elements = [
+            json!({"constraint":[{"key":"vs-1","expression":"($this as dateTime).toString().length() >= 8"}]}),
+        ];
+        let original = elements.clone();
+        correct_vital_signs(&mut elements, false);
+        assert_eq!(elements, original);
+        elements[0]["constraint"][0]["source"] =
+            json!("http://hl7.org/fhir/StructureDefinition/vitalsigns");
+        correct_vital_signs(&mut elements, false);
+        assert_eq!(
+            elements[0]["constraint"][0]["expression"],
+            "$this is dateTime implies $this.toString().length() >= 10"
+        );
+    }
 
     fn choices() -> Vec<Value> {
         vec![json!({"id":"Observation.component:bp.value[x]",

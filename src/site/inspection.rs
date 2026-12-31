@@ -103,23 +103,29 @@ impl Guide {
             }
         }
         let mut seen = BTreeSet::new();
-        let mut duplicate = BTreeSet::new();
+        let mut duplicate = BTreeMap::<String, BTreeSet<String>>::new();
         for c in ID.captures_iter(&cleaned) {
             let key = (&c[1], &c[2]);
             if key.0 == "name" && !c[0].starts_with("<a ") {
                 continue;
             }
-            if !seen.insert((c[1].to_owned(), c[2].to_owned())) && duplicate.insert(c[2].to_owned())
-            {
-                finding(
-                    report,
-                    file,
-                    "warning",
-                    "duplicate-anchor",
-                    &c[2],
-                    format!("Repeated {} attribute '{}'.", &c[1], &c[2]),
-                );
+            if !seen.insert((c[1].to_owned(), c[2].to_owned())) {
+                duplicate
+                    .entry(c[1].into())
+                    .or_default()
+                    .insert(c[2].into());
             }
+        }
+        for (attribute, ids) in duplicate {
+            let list = ids.into_iter().collect::<Vec<_>>().join(", ");
+            finding(
+                report,
+                file,
+                "warning",
+                "duplicate-anchor",
+                &list,
+                format!("Repeated {attribute} attributes: {list}."),
+            );
         }
         for cap in LINK.captures_iter(&cleaned) {
             let href = html_escape::decode_html_entities(&cap[1]);
@@ -174,6 +180,16 @@ pub(super) fn prepare(
     cache: &Path,
     now: DateTime<Utc>,
 ) -> Result<(Parts, BTreeMap<String, Value>)> {
+    if parameters(&p.guide).any(|(code, value)| code == "auto-oid-root" && !value.is_empty()) {
+        finding(
+            &mut p.report,
+            "n/a",
+            "information",
+            "offline-oid-root",
+            "ImplementationGuide",
+            "Cannot verify auto-oid-root against the OID registry offline.".into(),
+        );
+    }
     let mut versions = BTreeMap::new();
     for (code, value) in parameters(&p.guide) {
         if code == "path-pages"
@@ -326,11 +342,9 @@ pub(super) fn prepare(
                 let ns = read_json(&path)?;
                 for uid in rows(&ns["uniqueId"]) {
                     let uri = s(&uid["value"]);
-                    if uid["type"] == "uri" && uri.starts_with("urn:") {
-                        names.insert(
-                            uri.to_owned(),
-                            format!("NamingSystem-{}.html", s(&ns["id"])),
-                        );
+                    if uid["type"] == "uri" && uri.starts_with("urn:oid:") {
+                        let page = format!("NamingSystem-{}.html", s(&ns["id"]));
+                        names.insert(uri.to_owned(), page);
                     }
                 }
             }
@@ -361,6 +375,21 @@ pub(super) fn prepare(
                 &loc,
                 format!("No local definition for {key}. Expansion is unavailable."),
             ),
+            Err(expansion::Failure::Server(key))
+                if rows(&v["compose"]["exclude"]).next().is_some()
+                    && rows(&v["compose"]["include"]).any(|i| {
+                        i["system"] == key && i["filter"].is_null() && i["concept"].is_null()
+                    }) =>
+            {
+                finding(
+                    &mut p.report,
+                    &r.file,
+                    "warning",
+                    "expansion-system",
+                    &loc,
+                    format!("Cannot expand the whole system {key} with exclusions offline."),
+                );
+            }
             Err(expansion::Failure::Server(key)) => {
                 for (code, target) in [
                     ("expansion-server", "the HTML expansion table"),
@@ -384,6 +413,11 @@ pub(super) fn prepare(
 }
 
 pub(super) fn inputs(p: &mut Project, out: &Path, guide: &Guide, names: &Parts) {
+    let declared_terminology = p
+        .report
+        .dependencies
+        .iter()
+        .any(|dep| dep.starts_with("hl7.terminology.r4#"));
     for r in p.resources.values() {
         let v = &r.data;
         let kind = s(&v["resourceType"]);
@@ -400,8 +434,8 @@ pub(super) fn inputs(p: &mut Project, out: &Path, guide: &Guide, names: &Parts) 
                 }
             }
         }
-        for url in links {
-            if guide.urls.contains(&url) {
+        for url in &links {
+            if guide.urls.contains(url) {
                 finding(
                     &mut p.report,
                     file,
@@ -464,7 +498,9 @@ pub(super) fn inputs(p: &mut Project, out: &Path, guide: &Guide, names: &Parts) 
         }
         if v["text"]["div"].is_string() && v["url"].is_null() {
             for id in rows(&v["identifier"]) {
-                if let Some(page) = names.get(s(&id["system"])) {
+                if let Some(page) = names.get(s(&id["system"]))
+                    && (!declared_terminology || links.contains(page))
+                {
                     check_target(page.clone());
                 }
             }
@@ -476,7 +512,16 @@ pub(super) fn inputs(p: &mut Project, out: &Path, guide: &Guide, names: &Parts) 
             if let Some(t) =
                 s(&inc["system"]).strip_prefix("http://terminology.hl7.org/CodeSystem/")
             {
-                check_target(format!("CodeSystem-{t}.html"));
+                let page = format!("CodeSystem-{t}.html");
+                if declared_terminology
+                    && !links.contains(&page)
+                    && links.iter().any(|url| {
+                        url.starts_with("http://terminology.hl7.org/") && url.ends_with(&page)
+                    })
+                {
+                    continue;
+                }
+                check_target(page);
                 for c in rows(&inc["concept"]) {
                     check_target(format!("CodeSystem-{t}.html#{t}-{}", s(&c["code"])));
                 }
@@ -488,6 +533,24 @@ pub(super) fn inputs(p: &mut Project, out: &Path, guide: &Guide, names: &Parts) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn group_duplicate_ids_by_page_separately_from_named_anchors() {
+        let guide = Guide {
+            prefix: "https://example.org/ig/".into(),
+            urls: BTreeSet::new(),
+        };
+        let mut report = Project::load(Path::new("fixtures/r4")).unwrap().report;
+        report.issues.clear();
+        guide.page(&mut report,"index.html",r#"<i id="a"></i><i id="b"></i><i id="a"></i><i id="b"></i><a name="a"></a><a name="a"></a>"#,false);
+        let paths: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "duplicate-anchor")
+            .map(|i| i.path.as_str())
+            .collect();
+        assert_eq!(paths, ["a, b", "a"]);
+    }
+
     #[test]
     fn canonical_boundary_and_local_assets() {
         let guide = Guide {

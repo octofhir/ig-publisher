@@ -43,7 +43,7 @@ fn rows(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 // R4 packages can encode publisher-specific flags as ig-parameter extensions.
-fn parameters(ig: &Value) -> impl Iterator<Item = (&str, &str)> {
+pub(crate) fn parameters(ig: &Value) -> impl Iterator<Item = (&str, &str)> {
     let definition = &ig["definition"];
     let extra = rows(&definition["extension"])
         .filter(|e| e["url"] == "http://hl7.org/fhir/tools/StructureDefinition/ig-parameter")
@@ -301,6 +301,7 @@ pub(super) fn render(
     cache: &Path,
     out: &Path,
     now: DateTime<Utc>,
+    generated: &BTreeSet<String>,
 ) -> Result<()> {
     ensure!(
         matches!(
@@ -418,7 +419,7 @@ pub(super) fn render(
     let terminology = crate::narrative::Links::index(p, cache);
     let usages = xref::Usages::new(&jobs);
     for job in &jobs {
-        let additions = fragments::generate(
+        let mut additions = fragments::generate(
             job,
             &jobs,
             &parts,
@@ -427,6 +428,14 @@ pub(super) fn render(
             &terminology,
             cache,
         );
+        // Keep generated narrative prose out of the authored conformance
+        // check. The wrapper is site-only and never enters Resource.text.
+        if job.v["resourceType"] == "CapabilityStatement"
+            && generated.contains(&format!("CapabilityStatement/{}", s(&job.v["id"])))
+            && let Some(body) = additions.get_mut(&format!("{}-html-en.xhtml", job.stem))
+        {
+            *body = format!(r#"<section data-fhir="generated">{body}</section>"#);
+        }
         let keys = additions.keys().cloned().collect::<Vec<_>>();
         parts.extend(additions);
         for page in &job.pages {
@@ -521,7 +530,7 @@ pub(crate) fn profile_narratives(p: &mut Project, cache: &Path, generated: &BTre
     let mut result = Vec::new();
     for key in generated {
         let v = &p.resources[key].data;
-        if !v["snapshot"]["element"].is_array() {
+        if v["resourceType"] != "StructureDefinition" || !v["snapshot"]["element"].is_array() {
             continue;
         }
         let Some(job) = jobs.iter().find(|j| std::ptr::eq(j.v, v)) else {
