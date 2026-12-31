@@ -139,6 +139,7 @@ def benchmark():
     parser.add_argument("--jar", type=Path, required=True)
     parser.add_argument("--igpub", type=Path, default=ROOT / "target/release/igpub")
     parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--jira-spec", type=Path, help="Local copy of FHIR-us-core.xml")
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
     require(args.rounds > 0, "Expected at least one measured round")
@@ -149,6 +150,10 @@ def benchmark():
     root.mkdir()
     project = root / "source"
     prepare(args.source, project)
+    spec = Path("input-cache/jiraspec.xml")
+    if args.jira_spec:
+        (project / spec).parent.mkdir(exist_ok=True)
+        shutil.copyfile(args.jira_spec, project / spec)
     report = {
         "source": REVISION,
         "publisher": "3.0.12",
@@ -193,6 +198,22 @@ def benchmark():
             print(f"Starting {i}/{tool}", flush=True)
             pair[tool] = run(commands[tool], home, p, tool == "java")
             print(pair[tool], flush=True)
+            # The Java template may fetch a Jira artifact list even in offline mode.
+            # Share only that input when a local copy was not supplied.
+            if (
+                i == 0
+                and tool == "java"
+                and not args.jira_spec
+                and (p / spec).is_file()
+            ):
+                (project / spec).parent.mkdir(exist_ok=True)
+                shutil.copyfile(p / spec, project / spec)
+            if (project / spec).is_file():
+                report["jira_sha256"] = digest(project / spec)
+                require(
+                    (p / spec).is_file() and digest(p / spec) == report["jira_sha256"],
+                    f"Jira input changed in {p}",
+                )
             dev = home / ".fhir/packages/hl7.fhir.us.core#dev"
             if dev.exists():
                 dev.rename(p / "dev")

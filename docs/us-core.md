@@ -17,7 +17,9 @@ python3 -B scripts/us_core.py --source /tmp/US-Core-6.1.0 \
 
 Choose a fresh work directory and allow several GB of space. The Java template executes in the local user account. Only run trusted inputs. Both commands use `-ig . -generation-off -no-sushi -tx n/a -no-network`. The Java process has a 4 GiB heap limit. A helper creates the empty directory `temp/pages/_includes/en` during startup for the Java 3.0.12 page tree writer.
 
-The runner exports tracked files with Git, gives the tools separate copies of the same pinned packages and creates a new project and process on every invocation. Round zero warms the caches. Subsequent rounds alternate the order. Process start through exit is timed, excluding preparation and comparison. The output `comparison.json` includes each sample, median wall time, CPU seconds (user plus system) and peak RSS in MiB from `wait4`. Java also executes templates, creates narratives, renders additional downloads and runs more QA checks. Use the timings to estimate end-to-end cost for this command on the measured machine. They cannot isolate validator speed.
+The HL7 template may fetch [the US Core Jira specification](https://github.com/HL7/JIRA-Spec-Artifacts/blob/master/xml/FHIR-us-core.xml) even with `-no-network`. To use a saved copy, pass `--jira-spec /path/to/FHIR-us-core.xml`. Otherwise the runner shares the external XML input from the Java warmup, if available. It checks SHA-256 after each run. The comparison below used `f5f61885ef3dd53d249753a3893d9b2900b4608c34a2dec995d628c22464cf0a`. Without this file a standalone native run omits one Jira warning. Native builds never fetch the file.
+
+The runner exports tracked files with Git, gives the tools separate copies of the same pinned packages and creates a new project and process on every invocation. Round zero warms the caches. Subsequent rounds alternate the order. Process start through exit is timed, excluding preparation and comparison. The output `comparison.json` includes each sample, median wall time, CPU seconds (user plus system) and peak RSS in MiB from `wait4`. Java also executes templates, renders additional downloads and runs additional publication checks. Use the timings to estimate end-to-end cost for this command on the measured machine. They cannot isolate validator speed.
 
 ## Results on the pinned inputs
 
@@ -28,14 +30,17 @@ The runner exports tracked files with Git, gives the tools separate copies of th
 | Canonical links | 606 matching paths and 26 page targets |
 | Profiles | 59 equal differentials, 3,074 ordered snapshot elements |
 | Invariants | 3,624 matching occurrences by key, severity and FHIRPath expression |
-| Resource error counts | 392 of 393 match |
-| QA errors / warnings / hints | Java 269 / 965 / 463, native 270 / 403 / 83 |
+| Validation summary before suppressions | 393 of 393 resources match on both errors and warnings |
+| QA errors / warnings / hints | Both 269 / 965 / 463 |
+| Suppressed warnings / hints | Both 9 / 18 |
+| Visible findings | 1,697 matching file, severity and normalized location tuples, including duplicates |
+| Nonempty XHTML narratives | 386 top-level resources including the guide, plus 5 Bundle entries |
 
 The [comparison](../scripts/us_core_compare.py) checks manifest fields except the local output URL, date and Java's timestamp suffix on the description. Snapshot comparisons include IDs, paths, slice names and discriminators, cardinality, base, modifier and Must Support flags, types and profiles, binding strength and URL, fixed values, patterns and content references. They do not establish byte equality or equivalent runtime enforcement of every invariant.
 
 * The native snapshot has one additional `condition` link to `ele-1` at `QuestionnaireResponse.questionnaire.extension:url`. Both snapshots carry the invariant. The Java engine corrects the R4 `vitalsigns` day-precision check. Native expansion applies that correction only to the original core `vs-1` expression.
-* The example `DiagnosticReport/cbc` declares generated text without a `div`. Java generates a narrative. Native QA reports the missing required field. The comparison allows this one known error difference and fails on new discrepancies.
+* The native renderer preserves 110 existing top-level narratives. It adds 276 top-level narratives including `DiagnosticReport/cbc`, which has `text.status=generated` without a `div`, and five narratives inside Bundles. The renderer escapes values, shows coded data, quantities, references, profile constraints and extensions, and skips `Binary`, `Parameters` and resources selected by `no-narrative`. The comparison parses each XHTML root and checks coverage and preservation. It records 33 differences in `generated` versus `extensions` status. XHTML layout and wording differ.
 * The guide lacks workgroup declarations. Both tools report 210 missing owning committees. Other errors include missing OIDs, invalid Bundle URLs, offline terminology checks and a mismatched concept count. An unavailable CodeSystem release does not establish that the supplied code is invalid.
-* The native publisher omits Java's narrative generation and parts of its terminology, template, mapping and publication checks. Warning counts differ on 352 resources. The Java run suppresses nine warnings and 18 hints, while native suppression matches none in this guide. The report records per-resource error and warning deltas, changed top-level fields and the remaining condition link.
+* The visible QA comparison reads Java's `qa.txt` detail sections and native `qa.json`. It groups build-level diagnostics separately, treats OID checks on `identifier` as resource-level and maps a REST full URL mismatch to the enclosing Bundle entry. Diagnostic wording, rule IDs and OperationOutcome payloads can differ. The checks cover selected offline terminology, profile and publication rules. Matching this guide does not imply full Java QA compatibility on other guides.
 
 To compare an existing pair without re-running either publisher, run `python3 -B scripts/us_core_compare.py /tmp/igpub-us-core-run/1`.

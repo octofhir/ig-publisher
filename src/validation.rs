@@ -299,7 +299,8 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
     let engine = FhirPathEngine::new(Arc::new(create_function_registry()), model)
         .await
         .map_err(|e| anyhow::anyhow!("FHIRPath: {e}"))?;
-    let validator = FhirValidator::new_with_fhirpath(Arc::new(provider), Arc::new(engine))
+    let engine = Arc::new(engine);
+    let validator = FhirValidator::new_with_fhirpath(Arc::new(provider), engine.clone())
         .with_structure_interfaces(interfaces)
         .with_core_release(FhirVersion::R4)
         .with_core_codings(FhirVersion::R4, false)
@@ -344,6 +345,48 @@ pub(crate) async fn run(project: &mut Project, deps: &[Resource], all: bool) -> 
                 continue;
             }
             names.push(kind.to_owned());
+        }
+        if all {
+            for name in &names {
+                let Some(profile) = project.resources.values().find(|r| {
+                    r.data["resourceType"] == "StructureDefinition" && r.data["url"] == *name
+                }) else {
+                    continue;
+                };
+                let Some(root) = profile
+                    .data
+                    .pointer("/differential/element/0")
+                    .filter(|e| e["path"] == kind)
+                else {
+                    continue;
+                };
+                for rule in root["constraint"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["severity"] == "warning")
+                {
+                    let (Some(expr), Some(key)) =
+                        (rule["expression"].as_str(), rule["key"].as_str())
+                    else {
+                        continue;
+                    };
+                    if let Ok(context) = engine
+                        .prepare_context(Arc::new(data.clone()), Some(kind), &Default::default())
+                        .await
+                        && let Ok(result) = engine.evaluate(expr, &context).await
+                        && !result.is_constraint_satisfied()
+                    {
+                        project.report.issues.push(Issue {
+                            file: file.clone(),
+                            severity: "warning",
+                            path: kind.into(),
+                            code: key.into(),
+                            message: format!("{} ({expr})", rule["human"].as_str().unwrap_or(key)),
+                        });
+                    }
+                }
+            }
         }
         let result = validator.validate(data, names).await;
         project.report.checked += 1;
@@ -391,6 +434,11 @@ pub(crate) fn publication_checks(project: &mut Project) {
                     .into_iter()
                     .map(str::to_owned),
             );
+            for entry in res.data["entry"].as_array().into_iter().flatten() {
+                if let Ok(child) = profile_keys(&entry["resource"], None) {
+                    indirect.extend(child.into_iter().map(str::to_owned));
+                }
+            }
             examples.extend(keys.into_iter().map(str::to_owned));
         }
     }

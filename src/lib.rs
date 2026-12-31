@@ -2,10 +2,13 @@
 mod build;
 mod canonical;
 mod messages;
+mod narrative;
 mod package;
 mod project;
+mod publication;
 mod qa;
 mod snapshot;
+mod terminology;
 mod validation;
 
 pub use build::build;

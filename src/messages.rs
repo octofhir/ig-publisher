@@ -22,7 +22,7 @@ fn inspect_example(
     path: &str,
     file: &str,
     no_narrative: &BTreeSet<&str>,
-    systems: &BTreeSet<String>,
+    parent_disabled: bool,
     issues: &mut Vec<Issue>,
 ) {
     let Some(kind) = data["resourceType"].as_str() else {
@@ -37,10 +37,13 @@ fn inspect_example(
             "An Observation should normally identify the performer.".into(),
         ));
     }
+    let disabled = parent_disabled
+        || no_narrative.contains("*/*")
+        || no_narrative.contains(format!("{kind}/*").as_str())
+        || no_narrative.contains(format!("{kind}/{id}").as_str());
     if !matches!(kind, "Bundle" | "Binary" | "Parameters")
         && data.pointer("/text/div").is_none()
-        && (no_narrative.contains(format!("{kind}/*").as_str())
-            || no_narrative.contains(format!("{kind}/{id}").as_str()))
+        && disabled
     {
         issues.push(warning(
             file,
@@ -62,27 +65,9 @@ fn inspect_example(
                 &format!("{path}.entry[{i}].resource/*{ty}/{id}*/"),
                 file,
                 no_narrative,
-                systems,
+                disabled,
                 issues,
             );
-        }
-    }
-    for (i, coding) in data
-        .pointer("/code/coding")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        if let Some(system) = coding["system"].as_str()
-            && !systems.contains(system)
-        {
-            issues.push(warning(
-                file,
-                "unavailable-code-system",
-                format!("{path}.code.coding[{i}].system"),
-                format!("No local definition for {system}. Code membership is unknown."),
-            ));
         }
     }
     extension_urls(data, path, file, issues);
@@ -144,7 +129,7 @@ pub fn check(p: &mut Project, deps: &[Resource], cache: &Path) -> Result<()> {
                 r.data["resourceType"].as_str().unwrap_or_default(),
                 &r.file,
                 &no_narrative,
-                &systems,
+                false,
                 &mut p.report.issues,
             );
         }
@@ -181,6 +166,35 @@ fn matches(issue: &Issue, key: &str, line: &str) -> bool {
     if issue.severity == "error" {
         return false;
     }
+    if issue.code == "multi-type-binding" {
+        let text = line
+            .strip_prefix(&format!("INFORMATION: {key}: {}: ", issue.path))
+            .unwrap_or(line);
+        if let (Some((lhs, a)), Some((rhs, b))) =
+            (issue.message.split_once("(["), text.split_once("(["))
+            && lhs == rhs
+            && let (Some((a, suffix)), Some((b, tail))) = (a.split_once("])"), b.split_once("])"))
+        {
+            return suffix == tail
+                && a.split(", ").collect::<BTreeSet<_>>() == b.split(", ").collect();
+        }
+    }
+    if issue.message == line
+        && matches!(
+            issue.code.as_str(),
+            "missing-questionnaire" | "multi-type-binding"
+        )
+    {
+        return true;
+    }
+    if issue.code == "markup-in-mapping"
+        && line.starts_with("The string value contains text that looks like embedded HTML tags.")
+    {
+        return true;
+    }
+    if issue.code == "open-slice" && line == issue.message {
+        return true;
+    }
     let Some(body) = line.strip_prefix(if issue.severity == "warning" {
         "WARNING: "
     } else {
@@ -190,6 +204,13 @@ fn matches(issue: &Issue, key: &str, line: &str) -> bool {
     };
     if issue.code == "missing-description" {
         return body.starts_with(&format!("Unable to find ImplementationGuide.definition.resource.description for the resource {key}. "));
+    }
+    if issue.code == "no-profile-example" {
+        return body
+            == format!(
+                "{}: The Implementation Guide contains no examples for this profile",
+                issue.path
+            );
     }
     if issue.code == "indirect-example" {
         return body
@@ -202,6 +223,7 @@ fn matches(issue: &Issue, key: &str, line: &str) -> bool {
         return false;
     };
     match issue.code.as_str() {
+        "repeating-pattern" => text.starts_with("The repeating element has a pattern."),
         "dom-6" => text.starts_with("Constraint failed: dom-6: "),
         "unavailable-code-system" => text
             .strip_prefix("A definition for CodeSystem '")
@@ -231,7 +253,7 @@ pub fn suppress(p: &mut Project, root: &Path) -> Result<Vec<Issue>> {
     let rules: Vec<_> = text
         .lines()
         .map(str::trim)
-        .filter(|s| s.starts_with("WARNING: ") || s.starts_with("INFORMATION: "))
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
         .collect();
     let mut suppressed = vec![];
     let guide = format!(
@@ -450,10 +472,48 @@ fn check_extension_codes(project: &mut Project, deps: &[Resource]) {
                     (row["system"].as_str(), row["version"].as_str())
                 && !releases.contains(&(system, release))
             {
+                project.report.issues.push(Issue {
+                    file: r.file.clone(),
+                    severity: "warning",
+                    code: "unavailable-code-version".into(),
+                    path: format!(
+                        "{}.extension[{i}].value.ofType(code).system",
+                        r.data["resourceType"].as_str().unwrap_or_default()
+                    ),
+                    message: format!("No local release of {system} at {release}."),
+                });
                 project.report.issues.push(Issue{file:r.file.clone(),severity:"error",code:"unverified-required-code".into(),
                     path:format!("{}.extension[{i}].value.ofType(code)",r.data["resourceType"].as_str().unwrap_or_default()),
                     message:format!("Code {code} occurs in {binding}, but its required CodeSystem {system}|{release} cannot be verified offline.")});
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppress_only_matching_types_and_location_and_never_errors() {
+        let mut issue = Issue {
+            file: "example.json".into(),
+            severity: "information",
+            code: "multi-type-binding".into(),
+            path: "StructureDefinition.differential.element[3].binding".into(),
+            message: "Binding ([Coding, string]) on choice".into(),
+        };
+        let key = "StructureDefinition/example";
+        let line = format!(
+            "INFORMATION: {key}: {}: Binding ([string, Coding]) on choice",
+            issue.path
+        );
+        assert!(matches(&issue, key, &line));
+        assert!(!matches(&issue, key, &line.replace("[3]", "[4]")));
+        assert!(!matches(&issue, key, &line.replace("string", "Quantity")));
+        assert!(!matches(&issue, "StructureDefinition/another", &line));
+        issue.severity = "error";
+        assert!(!matches(&issue, key, &line));
+        assert!(!matches(&issue, key, &issue.message));
     }
 }

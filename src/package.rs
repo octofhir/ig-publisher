@@ -252,7 +252,7 @@ fn metadata(ig: &Value, date: &str) -> Result<Value> {
 
 // Match the implicit package dependencies in the pinned R4 reference build.
 // Only the emitted guide changes. Authored inputs stay untouched.
-fn packaged_guide(p: &Project) -> Result<Value> {
+pub(crate) fn packaged_guide(p: &Project) -> Result<Value> {
     let mut guide = p.guide.clone();
     if guide["language"].is_null() {
         let language = guide
@@ -271,6 +271,7 @@ fn packaged_guide(p: &Project) -> Result<Value> {
     let deps = guide["dependsOn"]
         .as_array_mut()
         .context("invalid dependsOn")?;
+    let mut implicit = Vec::new();
     for (name, version, uri) in [
         (
             "hl7.terminology.r4",
@@ -284,9 +285,10 @@ fn packaged_guide(p: &Project) -> Result<Value> {
         ),
     ] {
         if !deps.iter().any(|d| d["packageId"] == name) && name != p.guide["packageId"] {
-            deps.push(json!({"uri":uri,"packageId":name,"version":version}));
+            implicit.push(json!({"uri":uri,"packageId":name,"version":version}));
         }
     }
+    deps.splice(..0, implicit);
     Ok(guide)
 }
 

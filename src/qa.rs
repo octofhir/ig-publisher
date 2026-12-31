@@ -281,7 +281,7 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
             issue(
                 "warning",
                 "missing-fmm",
-                "ImplementationGuide.extension".into(),
+                "ImplementationGuide".into(),
                 "HL7 guides should declare a FHIR maturity level.".into(),
             );
         }
@@ -328,14 +328,6 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
                         }
                     }
                 }
-                if include.get("concept").is_some() {
-                    issue(
-                        "information",
-                        "offline-concepts",
-                        format!("ValueSet.compose.include[{i}]"),
-                        "Included concepts have not been checked by a terminology server.".into(),
-                    );
-                }
             }
         }
         for (i, concept) in data["jurisdiction"]
@@ -374,6 +366,8 @@ pub fn metadata(project: &mut Project, deps: &[Resource]) {
                     | "ValueSet"
                     | "StructureDefinition"
                     | "CapabilityStatement"
+                    | "SearchParameter"
+                    | "OperationDefinition"
                     | "ImplementationGuide"
             )
         ) {

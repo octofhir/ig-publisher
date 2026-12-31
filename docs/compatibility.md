@@ -82,7 +82,7 @@ Publisher 3.0.12 failed on the page tree with `NoSuchFileException` for `temp/pa
 
 ## US Core 6.1.0
 
-[US Core comparison and benchmark](us-core.md) covers 393 R4 JSON inputs, 59 profiles and 3,074 snapshot elements. The runner checks both package indexes, differentials, selected snapshot fields and per-resource error counts. It records all remaining warning-count differences.
+[US Core comparison and benchmark](us-core.md) covers 393 R4 JSON inputs, 59 profiles and 3,074 snapshot elements. The runner checks both package indexes, differentials, selected snapshot fields, complete validation summaries, visible QA locations by severity, suppression counts and narrative coverage. It records differences in narrative status. This comparison uses a shared Jira artifact list and disabled site generation.
 
 ### Offline behavior
 

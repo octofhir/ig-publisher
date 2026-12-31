@@ -44,6 +44,8 @@ igpub -ig fixtures/r4 -generation-off -no-sushi -tx n/a -no-network
 
 Both commands write `output/package.tgz`, `package.manifest.json`, `qa.json`, `qa.txt` and `qa.html` inside the guide. The archive includes the IG, definitions, examples, JSON and SQLite indexes, canonical paths, validation counts and OperationOutcomes. Packages carry `notForPublication: true`. Set `SOURCE_DATE_EPOCH` to a Unix timestamp for repeatable builds.
 
+Both builds generate missing XHTML narratives in memory before validation. Existing text is preserved. The renderer supports Bundle entries and the guide's `no-narrative` selectors. Its tables differ from Java's layout. A cached `input-cache/jiraspec.xml` enables a local check for obsolete Jira artifacts.
+
 | Command | Clean QA | Completed with resource errors | Build or argument failure |
 | --- | ---: | ---: | ---: |
 | `igpub build` | 0 | 1 | 2 |

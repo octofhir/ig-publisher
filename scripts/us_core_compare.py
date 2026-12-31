@@ -3,6 +3,7 @@
 import json
 import re
 import tarfile
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 
@@ -20,11 +21,79 @@ def constraints(e):
     return result
 
 
+def diagnostics(projects, qa):
+    keys = ("errs", "warnings", "hints", "suppressed-warnings", "suppressed-hints")
+    reference = json.loads((projects[0] / "qa.json").read_bytes())
+    counts = {key: qa[key] for key in keys}
+    require(counts == {key: reference[key] for key in keys}, "Different QA totals")
+    # The Java header also includes filtered messages. Read only visible sections.
+    expected, actual = Counter(), Counter()
+    file = None
+    for line in (projects[0] / "qa.txt").read_text().splitlines():
+        if line.startswith("== ") and line.endswith(" =="):
+            file = line[3:-3]
+        if not re.match(r"^(ERROR|WARNING|INFORMATION): ", line):
+            continue
+        level, rest = line.split(": ", 1)
+        if file == "n/a":
+            path = ""
+        else:
+            require(file and file.endswith(".json"), f"Missing section for {line}")
+            parts = rest.split(": ", 2)
+            path = parts[1] if "/" in parts[0] else parts[0]
+        expected[file, level.lower(), path] += 1
+    for issue in qa["issues"]:
+        file, path = issue["file"], issue["path"]
+        if not file.endswith(".json"):
+            file, path = "n/a", ""
+        elif issue["code"] == "missing-oid" and path == "identifier":
+            path = "Resource"
+        elif issue["code"] == "FS1014" and path.startswith("Bundle.entry["):
+            path = path.removesuffix(".fullUrl")
+        actual[file, issue["severity"], path] += 1
+    require(
+        actual == expected,
+        f"QA locations differ, missing {(expected - actual).most_common(5)}, extra {(actual - expected).most_common(5)}",
+    )
+    require(
+        sum(expected.values()) == sum(counts[k] for k in keys[:3]),
+        "Incomplete QA sections",
+    )
+    return {**counts, "matched_visible_findings": sum(actual.values())}
+
+
+def narratives(resource, key, output):
+    text = resource.get("text", {})
+    if "div" in text:
+        div = ET.fromstring(text["div"])
+        require(
+            div.tag == "{http://www.w3.org/1999/xhtml}div", f"Invalid XHTML at {key}"
+        )
+        require("".join(div.itertext()).strip(), f"Empty narrative at {key}")
+        output[key] = text["status"]
+    if resource["resourceType"] == "Bundle":
+        for i, entry in enumerate(resource.get("entry", [])):
+            if "resource" in entry:
+                narratives(entry["resource"], f"{key}#entry[{i}]", output)
+
+
+def original_text(project):
+    texts = {}
+    for folder in ("input/resources", "input/examples", "fsh-generated/resources"):
+        for path in (project / folder).glob("*.json"):
+            resource = json.loads(path.read_bytes())
+            key = resource["resourceType"], resource["id"]
+            if resource.get("text", {}).get("div"):
+                texts[key] = resource["text"]
+    return texts
+
+
 def compare(root):
     result = {}
     projects = [root / tool / "output" for tool in ("java", "native")]
     qa = json.loads((projects[1] / "qa.json").read_bytes())
     require(qa["checked"] == 393, "Not all US Core inputs were checked")
+    result["qa"] = diagnostics(projects, qa)
     result["native_error_codes"] = dict(
         Counter(i["code"] for i in qa["issues"] if i["severity"] == "error")
     )
@@ -68,13 +137,10 @@ def compare(root):
         result["error_verdict_mismatches"] = [
             k for k in sorted(x) if bool(x[k]["errors"]) != bool(y[k]["errors"])
         ]
-        # Generation-disabled igpub validates a missing generated narrative
-        # that Java fills in. Accept a future fix, fail on new error deltas.
-        for key, counts in result["errors_by_resource"].items():
-            require(
-                key == "DiagnosticReport/cbc" and counts == {"java": 0, "native": 1},
-                f"New error discrepancy for {key}: {counts}",
-            )
+        require(x == y, "Per-resource validation summaries differ")
+        java_text, native_text = {}, {}
+        authored = original_text(projects[1].parent)
+        preserved = 0
         totals = Counter()
         conditions = []
         changed_fields = Counter()
@@ -87,6 +153,14 @@ def compare(root):
             ):
                 continue
             x, y = pair(file)
+            key = y["resourceType"], y["id"]
+            if key in authored:
+                require(
+                    y.get("text") == authored[key], f"Replaced source text in {file}"
+                )
+                preserved += 1
+            narratives(x, file, java_text)
+            narratives(y, file, native_text)
             changed_fields.update(
                 k for k in x.keys() | y.keys() if x.get(k) != y.get(k)
             )
@@ -115,6 +189,23 @@ def compare(root):
                             "native": v.get("condition"),
                         }
                     )
+        require(java_text.keys() == native_text.keys(), "Different narrative coverage")
+        top = sum("#" not in key for key in java_text)
+        nested = len(java_text) - top
+        require((top, nested) == (386, 5), "Unexpected narrative scope")
+        result["narratives"] = {
+            "top_level": top,
+            "bundle_entries": nested,
+            "status_differences": {
+                key: {"java": status, "native": native_text[key]}
+                for key, status in java_text.items()
+                if status != native_text[key]
+            },
+        }
+        if (projects[1].parent / "input").exists():
+            require(preserved == len(authored) == 110, "Unexpected existing narratives")
+            result["narratives"]["preserved_top_level"] = preserved
+            result["narratives"]["generated_top_level"] = top - preserved
         result.update(totals)
         result["condition_differences"] = conditions
         for item in conditions:

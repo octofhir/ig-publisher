@@ -103,6 +103,7 @@ async fn generate(
     package::inherit_metadata(&mut p, now);
     snapshot::repair_slice_ids(&mut p)?;
     let deps = validation::load_dependencies(packages, &p, Some(cache))?;
+    crate::narrative::generate(&mut p);
     validation::run(&mut p, &deps, true).await?;
     validation::publication_checks(&mut p);
     crate::qa::metadata(&mut p, &deps);
@@ -114,6 +115,9 @@ async fn generate(
     let versions = crate::canonical::pins(&p, &deps, cache)?;
     snapshot::expand(&mut p, &deps, cache, &versions)?;
     crate::canonical::apply(&mut p, &versions)?;
+    crate::terminology::check(&mut p, &deps, cache)?;
+    crate::publication::check(&mut p, cache, root)?;
+    crate::publication::jira(&mut p, root)?;
     p.report.issues.sort();
     package::write(&p, out, now)?;
     let suppressed = crate::messages::suppress(&mut p, root)?;
