@@ -1,0 +1,41 @@
+{
+  "resourceType": "ImplementationGuide",
+  "id": "example.clinic.consumer",
+  "url": "https://example.org/fhir/clinic-consumer/ImplementationGuide/example.clinic.consumer",
+  "version": "0.1.0",
+  "name": "ClinicConsumer",
+  "title": "Clinic package consumer",
+  "status": "draft",
+  "publisher": "Example Clinic",
+  "description": "Synthetic guide for testing local publication.",
+  "packageId": "example.clinic.consumer",
+  "license": "CC0-1.0",
+  "fhirVersion": [
+    "4.0.1"
+  ],
+  "dependsOn": [
+    {
+      "uri": "https://example.org/fhir/clinic/ImplementationGuide/example.clinic",
+      "packageId": "example.clinic",
+      "version": "0.1.0"
+    }
+  ],
+  "definition": {
+    "resource": [
+      {
+        "reference": {
+          "reference": "Patient/reader"
+        },
+        "exampleCanonical": "https://example.org/fhir/clinic/StructureDefinition/clinic-patient",
+        "name": "Clinic patient reader",
+        "description": "Synthetic record for the reader test case."
+      }
+    ],
+    "parameter": [
+      {
+        "code": "path-resource",
+        "value": "input/examples"
+      }
+    ]
+  }
+}

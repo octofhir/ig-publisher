@@ -1,0 +1,10 @@
+/target/
+.DS_Store
+/fixtures/*/output/
+/fixtures/*/temp/
+/fixtures/*/template/
+/fixtures/*/input-cache/
+/fixtures/*/fsh-generated/
+/fixtures/*/qa/
+/fixtures/*/ig-tx-cache/
+/fixtures/*/oids.ini

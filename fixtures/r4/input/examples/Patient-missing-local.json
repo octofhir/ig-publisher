@@ -1,0 +1,16 @@
+{
+  "resourceType": "Patient",
+  "id": "missing-local",
+  "meta": {
+    "profile": [
+      "https://example.org/fhir/clinic/StructureDefinition/clinic-patient"
+    ]
+  },
+  "identifier": [
+    {
+      "system": "https://example.org/fhir/clinic/id/regional",
+      "value": "missing-local"
+    }
+  ],
+  "birthDate": "2000-01-01"
+}

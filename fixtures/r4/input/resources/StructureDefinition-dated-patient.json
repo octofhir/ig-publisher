@@ -1,0 +1,28 @@
+{
+  "resourceType": "StructureDefinition",
+  "id": "dated-patient",
+  "url": "https://example.org/fhir/clinic/StructureDefinition/dated-patient",
+  "version": "0.1.0",
+  "name": "DatedPatient",
+  "status": "draft",
+  "description": "DatedPatient constraints for synthetic patient records.",
+  "fhirVersion": "4.0.1",
+  "kind": "resource",
+  "abstract": false,
+  "type": "Patient",
+  "baseDefinition": "http://hl7.org/fhir/StructureDefinition/Patient",
+  "derivation": "constraint",
+  "differential": {
+    "element": [
+      {
+        "id": "Patient",
+        "path": "Patient"
+      },
+      {
+        "id": "Patient.birthDate",
+        "path": "Patient.birthDate",
+        "min": 1
+      }
+    ]
+  }
+}

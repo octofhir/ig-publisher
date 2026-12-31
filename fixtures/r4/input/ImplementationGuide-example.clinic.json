@@ -1,0 +1,86 @@
+{
+  "resourceType": "ImplementationGuide",
+  "id": "example.clinic",
+  "url": "https://example.org/fhir/clinic/ImplementationGuide/example.clinic",
+  "version": "0.1.0",
+  "name": "ClinicExample",
+  "title": "Clinic validation examples",
+  "status": "draft",
+  "publisher": "Example Clinic",
+  "description": "Synthetic guide for testing local publication.",
+  "packageId": "example.clinic",
+  "license": "CC0-1.0",
+  "fhirVersion": [
+    "4.0.1"
+  ],
+  "definition": {
+    "resource": [
+      {
+        "reference": {
+          "reference": "CodeSystem/ward"
+        },
+        "exampleBoolean": false
+      },
+      {
+        "reference": {
+          "reference": "ValueSet/ward"
+        },
+        "exampleBoolean": false
+      },
+      {
+        "reference": {
+          "reference": "StructureDefinition/dated-patient"
+        },
+        "exampleBoolean": false
+      },
+      {
+        "reference": {
+          "reference": "StructureDefinition/clinic-patient"
+        },
+        "exampleBoolean": false
+      },
+      {
+        "reference": {
+          "reference": "Patient/valid"
+        },
+        "exampleCanonical": "https://example.org/fhir/clinic/StructureDefinition/clinic-patient",
+        "name": "Clinic patient valid",
+        "description": "Synthetic record for the valid test case."
+      },
+      {
+        "reference": {
+          "reference": "Patient/both"
+        },
+        "exampleCanonical": "https://example.org/fhir/clinic/StructureDefinition/clinic-patient",
+        "name": "Clinic patient both",
+        "description": "Synthetic record for the both test case."
+      },
+      {
+        "reference": {
+          "reference": "Patient/missing-date"
+        },
+        "exampleCanonical": "https://example.org/fhir/clinic/StructureDefinition/clinic-patient",
+        "name": "Clinic patient missing-date",
+        "description": "Synthetic record for the missing-date test case."
+      },
+      {
+        "reference": {
+          "reference": "Patient/missing-local"
+        },
+        "exampleCanonical": "https://example.org/fhir/clinic/StructureDefinition/clinic-patient",
+        "name": "Clinic patient missing-local",
+        "description": "Synthetic record for the missing-local test case."
+      }
+    ],
+    "parameter": [
+      {
+        "code": "path-resource",
+        "value": "input/resources"
+      },
+      {
+        "code": "path-resource",
+        "value": "input/examples"
+      }
+    ]
+  }
+}

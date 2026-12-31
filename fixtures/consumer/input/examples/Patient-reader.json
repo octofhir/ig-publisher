@@ -1,0 +1,16 @@
+{
+  "resourceType": "Patient",
+  "id": "reader",
+  "meta": {
+    "profile": [
+      "https://example.org/fhir/clinic/StructureDefinition/clinic-patient"
+    ]
+  },
+  "identifier": [
+    {
+      "system": "https://example.org/fhir/clinic/id/local",
+      "value": "reader"
+    }
+  ],
+  "birthDate": "2000-01-01"
+}

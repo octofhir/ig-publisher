@@ -1,0 +1,23 @@
+{
+  "resourceType": "CodeSystem",
+  "id": "ward",
+  "url": "https://example.org/fhir/clinic/CodeSystem/ward",
+  "version": "0.1.0",
+  "name": "ClinicWard",
+  "status": "draft",
+  "description": "Synthetic clinic wards.",
+  "caseSensitive": true,
+  "content": "complete",
+  "concept": [
+    {
+      "code": "east",
+      "display": "East"
+    },
+    {
+      "code": "west",
+      "display": "West"
+    }
+  ],
+  "title": "Clinic wards",
+  "experimental": false
+}

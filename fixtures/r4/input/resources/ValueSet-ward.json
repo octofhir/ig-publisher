@@ -1,0 +1,18 @@
+{
+  "resourceType": "ValueSet",
+  "id": "ward",
+  "url": "https://example.org/fhir/clinic/ValueSet/ward",
+  "version": "0.1.0",
+  "name": "ClinicWardCodes",
+  "status": "draft",
+  "description": "Codes for the example clinic.",
+  "compose": {
+    "include": [
+      {
+        "system": "https://example.org/fhir/clinic/CodeSystem/ward"
+      }
+    ]
+  },
+  "title": "Clinic ward codes",
+  "experimental": false
+}

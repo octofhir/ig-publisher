@@ -1,0 +1,15 @@
+{
+  "resourceType": "Patient",
+  "id": "missing-date",
+  "meta": {
+    "profile": [
+      "https://example.org/fhir/clinic/StructureDefinition/clinic-patient"
+    ]
+  },
+  "identifier": [
+    {
+      "system": "https://example.org/fhir/clinic/id/local",
+      "value": "missing-date"
+    }
+  ]
+}
