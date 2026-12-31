@@ -906,7 +906,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "maki-site"
 version = "0.0.9"
-source = "git+https://github.com/octofhir/maki.git?rev=eec335c20283e44f5702cc17b735af218b283b3c#eec335c20283e44f5702cc17b735af218b283b3c"
+source = "git+https://github.com/octofhir/maki.git?rev=490c36a1baa1d6113f91031bd6423f7e5fb2bcfe#490c36a1baa1d6113f91031bd6423f7e5fb2bcfe"
 dependencies = [
  "anyhow",
  "chrono",

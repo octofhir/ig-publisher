@@ -11,10 +11,13 @@ use std::{
 };
 mod data;
 mod downloads;
+mod expansion;
 mod files;
 mod formats;
 mod fragments;
+mod inspection;
 mod links;
+mod profile;
 pub(crate) use files::{archive_site, publish, remove_previous};
 type Parts = BTreeMap<String, String>;
 const BASE: &str = "fhir2.base.template#1.1.1";
@@ -245,7 +248,7 @@ fn output(
 }
 
 pub(super) fn render(
-    p: &Project,
+    p: &mut Project,
     root: &Path,
     cache: &Path,
     out: &Path,
@@ -260,6 +263,7 @@ pub(super) fn render(
     );
     fs::create_dir_all(out.join("en"))?;
     let (mut templates, layouts, config) = load(root, cache, out)?;
+    let (names, expanded) = inspection::prepare(p, root, cache, now)?;
     let guide = crate::package::packaged_guide(p)?;
     let mut records = vec![(&guide, false)];
     for (key, r) in &p.resources {
@@ -286,6 +290,14 @@ pub(super) fn render(
     let (site, mut parts, chapters) = data::context(p, &jobs, root, cache, now)?;
     fragments::guide(&jobs, &mut parts, &p.guide);
     let mut model = formats::Model::new(cache);
+    expansion::write(
+        out,
+        &mut model,
+        &jobs,
+        &expanded,
+        now,
+        s(&site["data"]["fhir"]["canonical"]),
+    )?;
     let mut all = Vec::new();
     let mut examples = Vec::new();
     let suppress = rows(&p.guide["definition"]["parameter"])
@@ -353,7 +365,7 @@ pub(super) fn render(
         )?;
     }
     for job in &jobs {
-        let additions = fragments::generate(job, &jobs, &parts);
+        let additions = fragments::generate(job, &jobs, &parts, expanded.get(s(&job.v["url"])));
         let keys = additions.keys().cloned().collect::<Vec<_>>();
         parts.extend(additions);
         for page in &job.pages {
@@ -371,9 +383,8 @@ pub(super) fn render(
             parts.remove(&key);
         }
     }
-    Ok(())
+    links::audit(out, p, root, &names)
 }
-pub(crate) use links::audit;
 struct Job<'a> {
     stem: String,
     v: &'a Value,

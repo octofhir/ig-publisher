@@ -10,7 +10,7 @@ name = "igpub"
 path = "src/main.rs"
 
 [dependencies]
-maki-site = { git = "https://github.com/octofhir/maki.git", rev = "eec335c20283e44f5702cc17b735af218b283b3c" }
+maki-site = { git = "https://github.com/octofhir/maki.git", rev = "490c36a1baa1d6113f91031bd6423f7e5fb2bcfe" }
 regex = "1"
 percent-encoding = "2"
 csv = "1"

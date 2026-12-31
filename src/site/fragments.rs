@@ -105,6 +105,64 @@ fn link(url: &str, jobs: &[Job]) -> String {
     }
     esc(url)
 }
+fn binding_rows(out: &mut Vec<String>, path: &str, b: &Value, jobs: &[Job]) {
+    if !b.is_object() {
+        return;
+    }
+    let url = s(&b["valueSet"]);
+    let strength = esc(s(&b["strength"]));
+    let mut add = |id: &str, status: &str, usage: &str, code: &str, desc: &str| {
+        let (base, version) = code.split_once('|').unwrap_or((code, ""));
+        let source = if code.is_empty() {
+            ""
+        } else if jobs.iter().any(|j| j.v["url"] == base) {
+            "This guide"
+        } else if base.starts_with("http://hl7.org/fhir/ValueSet/") {
+            "FHIR"
+        } else {
+            "External"
+        };
+        let term = if code.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<span data-clipboard-text="{}">{}</span>"#,
+                esc(code),
+                link(code, jobs)
+            )
+        };
+        out.push(row(&[
+            id,
+            status,
+            usage,
+            &term,
+            &esc(version),
+            source,
+            desc,
+        ]));
+    };
+    add(
+        path,
+        "Base",
+        &strength,
+        url,
+        &profile::binding_description(b),
+    );
+    for ext in rows(&b["extension"]) {
+        let kind = match s(&ext["url"]).rsplit('/').next() {
+            Some("elementdefinition-maxValueSet") => "Max Binding",
+            Some("elementdefinition-minValueSet") => "Min Binding",
+            _ => continue,
+        };
+        if let Some(url) = ext["valueCanonical"]
+            .as_str()
+            .or_else(|| ext["valueUri"].as_str())
+        {
+            add("", "Additional / all", kind, url, "");
+        }
+    }
+}
+
 fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
     let v = job.v;
     let diff = rows(&v["differential"]["element"])
@@ -122,18 +180,35 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
     ] {
         let mut elements = Vec::new();
         let mut bindings = Vec::new();
-        let mut invariants = Vec::new();
+        let mut constraints = BTreeMap::<String, (&Value, Vec<String>)>::new();
         let mut definitions = Vec::new();
-        for e in rows(snapshot) {
+        let view = profile::view(v, scope);
+        let prefix = match dict {
+            "-key" => "key_",
+            "-diff" => "diff_",
+            _ => "",
+        };
+        let hierarchy = match dict {
+            "-key" => "k-",
+            "-diff" => "",
+            _ => "s-",
+        };
+        let mut anchors = view
+            .elements
+            .iter()
+            .map(|(e, _, _)| s(&e["id"]).to_owned())
+            .collect::<BTreeSet<_>>();
+        let mut hierarchy_ids = BTreeMap::<String, usize>::new();
+        for (e, display, change) in &view.elements {
             let key = s(&e["id"]);
             let ms = e["mustSupport"] == true;
-            if scope != "snapshot"
-                && !diff.contains(key)
-                && (scope == "diff" || (!ms && e["min"] == 0))
-            {
-                continue;
-            }
-            let id = esc(key);
+            let id = esc(display);
+            let differential = scope == "diff";
+            let rules = if differential {
+                change.unwrap_or(&Value::Null)
+            } else {
+                e
+            };
             let card = format!("{}..{}", e["min"], esc(s(&e["max"])));
             let flags = format!(
                 "{}{}{}{}",
@@ -166,41 +241,148 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                     }
                 }
             }
+            short.push_str(&profile::slicing(e));
             let b = &e["binding"];
+            binding_rows(&mut bindings, &id, &rules["binding"], jobs);
             if let Some(url) = b["valueSet"].as_str() {
                 let term = link(url, jobs);
                 let strength = esc(s(&b["strength"]));
-                bindings.push(row(&[&id, &strength, &term]));
-                short.push_str(&format!("<br/>Binding: {term} ({strength})"));
+                short.push_str(&format!(
+                    "<br/>Binding: {term} ({strength}){}",
+                    if differential && !rules["binding"].is_object() {
+                        String::new()
+                    } else {
+                        profile::binding_description(b)
+                    }
+                ));
             }
-            for rule in rows(&e["constraint"]) {
-                invariants.push(row(&[
-                    &esc(s(&rule["key"])),
-                    &id,
-                    &esc(s(&rule["severity"])),
-                    &esc(s(&rule["human"])),
-                    &esc(s(&rule["expression"])),
-                ]));
+            for rule in rows(&rules["constraint"]) {
+                constraints
+                    .entry(esc(s(&rule["key"])))
+                    .or_insert_with(|| (rule, Vec::new()))
+                    .1
+                    .push(id.clone());
             }
             if scope == "snapshot" {
                 for m in rows(&e["mapping"]) {
                     maps.push(row(&[&id, &esc(s(&m["identity"])), &esc(s(&m["map"]))]));
                 }
             }
-            let label = format!("<a href=\"{}-definitions.html#{id}\">{id}</a>", job.stem);
-            elements.push(row(&[&label, &flags, &card, &types, &short]));
+            let actual = esc(key);
+            let target = if !display.ends_with("[x]")
+                && scope != "snapshot"
+                && view.implicit.contains(display)
+            {
+                actual.clone()
+            } else {
+                format!("{prefix}{actual}")
+            };
+            let label = format!(
+                "<a href=\"{}-definitions.html#{target}\">{id}</a>",
+                job.stem
+            );
+            let all_slices = e["slicing"].is_object()
+                && (!differential || rules["slicing"].is_object())
+                && !s(&e["path"]).ends_with(".extension")
+                && !key.contains("[x]")
+                && !s(&e["path"]).ends_with(".modifierExtension")
+                && view
+                    .elements
+                    .iter()
+                    .any(|(_, x, _)| x.starts_with(&format!("{display}.")));
+            if !(scope == "snapshot" && e["max"] == "0" && key.ends_with("[x]")) {
+                let mut anchor = |value: &str| {
+                    let fragment = format!("{hierarchy}{}", esc(value).replace("[x]", "_x_"));
+                    let count = hierarchy_ids.entry(fragment.clone()).or_default();
+                    *count += 1;
+                    let frag = if *count == 1 {
+                        fragment
+                    } else {
+                        format!("{fragment}.{count}")
+                    };
+                    format!(r#"<a name="{frag}"></a>"#)
+                };
+                let name = format!("{}{label}", anchor(display));
+                if !display.ends_with("[x]")
+                    && scope != "snapshot"
+                    && view.implicit.contains(display)
+                    && change.is_none()
+                {
+                    elements.push(row(&[
+                        &format!("{name} (slices)"),
+                        "",
+                        "",
+                        "",
+                        &profile::slicing(e),
+                    ]));
+                    continue;
+                }
+                elements.push(row(&[&name, &flags, &card, &types, &short]));
+                if all_slices {
+                    let title = format!("{}<b>{id} — All Slices</b>", anchor(display));
+                    elements.push(row(&[&title, "", "", "", &profile::slicing(e)]));
+                }
+                if !differential
+                    && e["slicing"].is_object()
+                    && key.ends_with("[x]")
+                    && key != s(&e["path"])
+                {
+                    let title = format!("{}<b>Slices for {id}</b>", anchor(s(&e["path"])));
+                    elements.push(row(&[&title, "", "", "", &profile::slicing(e)]));
+                }
+            }
+            if !display.ends_with("[x]")
+                && scope != "snapshot"
+                && view.implicit.contains(display)
+                && change.is_none()
+            {
+                continue;
+            }
             let desc = esc(s(&e["definition"]));
             let note = esc(s(&e["comment"]));
-            let prefix = match dict {
-                "-key" => "key_",
-                "-diff" => "diff_",
-                _ => "",
-            };
+            let mut alias_links = String::new();
+            for alias in profile::aliases(e) {
+                if anchors.insert(alias.clone()) {
+                    alias_links.push_str(&format!("<a name=\"{prefix}{}\"></a>", esc(&alias)));
+                }
+            }
+            let details = profile::details(e);
             definitions.push(row(&[
-                &format!("<a name=\"{prefix}{id}\" href=\"#{prefix}{id}\"><b>{id}</b></a>"),
-                &format!("{card} {flags} {types}<p>{desc}</p>{short}<p>{note}</p>"),
+                &format!("{alias_links}<a name=\"{prefix}{actual}\" href=\"#{prefix}{actual}\"><b>{id}</b></a>"),
+                &format!("{card} {flags} {types}<p>{desc}</p>{short}<p>{note}</p>{details}"),
             ]));
         }
+        // The binding index covers typed choice alternatives even where
+        // the hierarchy only exposes the explicitly constrained slice.
+        if scope != "diff" {
+            let shown = view
+                .elements
+                .iter()
+                .map(|(e, _, _)| s(&e["id"]))
+                .collect::<BTreeSet<_>>();
+            for e in rows(snapshot) {
+                let id = s(&e["id"]);
+                if id.contains("[x]:")
+                    && !shown.contains(id)
+                    && e["sliceName"].is_string()
+                    && e["max"] != "0"
+                {
+                    binding_rows(&mut bindings, &esc(id), &e["binding"], jobs);
+                }
+            }
+        }
+        let invariants = constraints
+            .into_iter()
+            .map(|(key, (rule, paths))| {
+                row(&[
+                    &key,
+                    &esc(profile::grade(rule)),
+                    &paths.join(", "),
+                    &esc(s(&rule["human"])),
+                    &esc(s(&rule["expression"])),
+                ])
+            })
+            .collect::<Vec<_>>();
         let structure = table(
             &[
                 "Name",
@@ -212,7 +394,10 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
             &elements,
         );
         add(scope, structure.clone());
-        add(&format!("{scope}-all"), structure);
+        add(
+            &format!("{scope}-all"),
+            structure.replace("<a name=\"", "<a name=\"all-"),
+        );
         add(
             &format!("dict{dict}"),
             table(&["Element", "Details"], &definitions),
@@ -231,14 +416,28 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
         };
         add(
             &format!("tx{suffix}"),
-            section(title, table(&["Path", "Strength", "Value set"], &bindings)),
+            section(
+                title,
+                table(
+                    &[
+                        "Path",
+                        "Status",
+                        "Usage",
+                        "ValueSet",
+                        "Version",
+                        "Source",
+                        "Documentation",
+                    ],
+                    &bindings,
+                ),
+            ),
         );
         add(
             &format!("inv{suffix}"),
             section(
                 "Constraints",
                 table(
-                    &["Key", "Path", "Severity", "Description", "Expression"],
+                    &["Id", "Grade", "Path(s)", "Description", "Expression"],
                     &invariants,
                 ),
             ),
@@ -271,7 +470,8 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
     mappings.push_str(&table(&["Element", "Identity", "Mapping"], &maps));
     add("maps", mappings);
     let summary = format!(
-        "<p><b>Summary</b></p><p>Mandatory: {} elements. Must Support: {} elements.</p>",
+        "<div data-fhir=\"generated\"><p><b>Summary</b></p>{}<p>Mandatory: {} elements. Must Support: {} elements.</p></div>",
+        maki_site::markdown(s(&v["description"])),
         rows(snapshot)
             .filter(|e| e["min"].as_u64().unwrap_or_default() > 0 && diff.contains(s(&e["id"])))
             .count(),
@@ -289,7 +489,7 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
         add(&format!("pseudo-{f}"), String::new());
     }
 }
-pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts) -> Parts {
+pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts, expansion: Option<&Value>) -> Parts {
     let mut parts = Parts::new();
     let v = job.v;
     let stem = &job.stem;
@@ -346,6 +546,20 @@ pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts) -> Parts {
         if !links.is_empty() {
             view.push_str(&format!("<p>References</p><ul>{links}</ul>"));
         }
+    }
+    if v["resourceType"] == "OperationDefinition" {
+        for param in rows(&v["parameter"]) {
+            if let Some(doc) = param["documentation"].as_str() {
+                view.push_str(&format!(
+                    "<p><b>{}</b></p>{}",
+                    esc(s(&param["name"])),
+                    maki_site::markdown(doc)
+                ));
+            }
+        }
+    }
+    if v["resourceType"] == "OperationDefinition" {
+        view = format!("<section data-fhir=\"generated\">{view}</section>");
     }
     add("html", view);
     add(
@@ -434,7 +648,7 @@ pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts) -> Parts {
             cld.push_str("<p>No composition supplied.</p>");
         }
         add("cld", cld);
-        let list = rows(&v["expansion"]["contains"])
+        let list = rows(&expansion.unwrap_or(&v["expansion"])["contains"])
             .map(|c| {
                 row(&[
                     &esc(s(&c["system"])),

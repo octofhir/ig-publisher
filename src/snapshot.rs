@@ -500,6 +500,16 @@ fn overlay(row: &mut Value, change: &Value) -> Result<()> {
     let old_max = maximum(&row["max"])?;
     for (field, value) in change.as_object().context("invalid element")? {
         if matches!(field.as_str(), "slicing" | "binding") && row[field].is_object() {
+            // Additional min/max bindings constrain the old value set. A
+            // differential which replaces that set must restate its limits.
+            if field == "binding"
+                && value["valueSet"].is_string()
+                && row[field]["valueSet"] != value["valueSet"]
+                && let Some(ext) = row[field]["extension"].as_array_mut()
+            {
+                ext.retain(|x|!matches!(x["url"].as_str(),
+                        Some("http://hl7.org/fhir/StructureDefinition/elementdefinition-maxValueSet"|"http://hl7.org/fhir/StructureDefinition/elementdefinition-minValueSet")));
+            }
             for (k, v) in value.as_object().context("invalid element property")? {
                 row[field][k] = v.clone();
             }
@@ -603,6 +613,18 @@ mod tests {
         align_slices(&mut diff).unwrap();
         assert_eq!(diff[1]["id"], "Extension.extension:a.value[x]");
         assert_eq!(diff[2]["id"], "Extension.extension:b.url");
+    }
+
+    #[test]
+    fn binding_replacement_drops_obsolete_limits_only() {
+        let mut row = json!({"min":0,"max":"1","binding":{"valueSet":"urn:old","extension":[
+            {"url":"http://hl7.org/fhir/StructureDefinition/elementdefinition-maxValueSet","valueCanonical":"urn:max"},
+            {"url":"urn:other","valueString":"keep"}]}});
+        overlay(&mut row, &json!({"binding":{"valueSet":"urn:new"}})).unwrap();
+        assert_eq!(
+            row["binding"]["extension"],
+            json!([{"url":"urn:other","valueString":"keep"}])
+        );
     }
 
     #[test]

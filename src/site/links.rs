@@ -30,7 +30,10 @@ pub(super) fn finish(html: &str) -> String {
         .into_owned()
 }
 /// Check the rendered English guide. Never follow links or read outside staging.
-pub(crate) fn audit(out: &Path, report: &mut crate::Report) -> Result<()> {
+pub(crate) fn audit(out: &Path, p: &mut Project, root: &Path, names: &Parts) -> Result<()> {
+    let guide = inspection::Guide::new(p);
+    inspection::inputs(p, out, &guide, names);
+    let report = &mut p.report;
     let attr = Regex::new(r#"(?i)\s(href|src|name|id)\s*=\s*["']([^"'<>]+)["']"#)?;
     let comment = Regex::new(r"(?s)<!--.*?-->")?;
     let mut paths = BTreeSet::new();
@@ -40,12 +43,36 @@ pub(crate) fn audit(out: &Path, report: &mut crate::Report) -> Result<()> {
     for path in files::tree(out)? {
         let file = path.to_string_lossy().replace('\\', "/");
         paths.insert(file.clone());
+        if file.ends_with(".details")
+            && fs::read_to_string(out.join(&path))?
+                .trim_start()
+                .starts_with('<')
+        {
+            report.issues.push(crate::Issue {
+                file: file.clone(),
+                severity: "warning",
+                code: "html-content-type".into(),
+                path: String::new(),
+                message: "File starts with markup but has no HTML extension.".into(),
+            });
+        }
+        if file.ends_with(".html")
+            && file.contains('/')
+            && root
+                .join("input/images")
+                .join(file.strip_prefix("en/").unwrap_or(&file))
+                .is_file()
+        {
+            guide.page(report, &file, &fs::read_to_string(out.join(&path))?, true);
+            continue;
+        }
         if !file.starts_with("en/") || !file.ends_with(".html") || file.matches('/').count() != 1 {
             continue;
         }
         let mut ids = BTreeSet::new();
         let source = base.join(&file)?;
         let text = fs::read_to_string(out.join(&path))?;
+        guide.page(report, &file, &text, false);
         for c in attr.captures_iter(&comment.replace_all(&text, "")) {
             let value = html_escape::decode_html_entities(c[2].trim()).into_owned();
             if c[1].eq_ignore_ascii_case("id") || c[1].eq_ignore_ascii_case("name") {

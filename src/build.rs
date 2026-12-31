@@ -55,10 +55,15 @@ fn prepare(out: &Path) -> Result<()> {
 fn qa(p: &Project, out: &Path, now: DateTime<Utc>, suppressed: &[crate::Issue]) -> Result<()> {
     let r = &p.report;
     let ig = &p.guide;
+    let broken = r
+        .issues
+        .iter()
+        .filter(|i| matches!(i.code.as_str(), "broken-link" | "canonical-target"))
+        .count();
     let mut data = json!({"tool":TOOL,"package-id":ig["packageId"],"ig-ver":ig["version"],"version":"4.0.1",
         "url":ig["url"],"name":ig["name"],"title":ig["title"],"description":ig["description"].as_str().unwrap_or_default(),"status":ig["status"],
-        "date":now.to_rfc2822(),"dateISO8601":now.to_rfc3339(),"errs":r.error_count(),
-        "warnings":r.count("warning"),"hints":r.count("information"),"broken-links":r.issues.iter().filter(|i|i.code=="broken-link").count(),"suppressed-hints":suppressed.iter().filter(|i|i.severity=="information").count(),"suppressed-warnings":suppressed.iter().filter(|i|i.severity=="warning").count(),"suppressed":suppressed,
+        "date":now.to_rfc2822(),"dateISO8601":now.to_rfc3339(),"errs":r.error_count()-broken,
+        "warnings":r.count("warning"),"hints":r.count("information"),"broken-links":broken,"suppressed-hints":suppressed.iter().filter(|i|i.severity=="information").count(),"suppressed-warnings":suppressed.iter().filter(|i|i.severity=="warning").count(),"suppressed":suppressed,
         "scope":r.scope,"checked":r.checked,"issues":r.issues});
     if let Some(date) = ig.get("date") {
         data["ig-date"] = date.clone();
@@ -127,8 +132,8 @@ async fn generate(
     let suppressed = crate::messages::suppress(&mut p, root)?;
     if site {
         p.report.scope = "R4 JSON resources, HL7 site via Maki (offline, no external TX)";
-        crate::site::render(&p, root, cache, &out.join("site"), now)?;
-        crate::site::audit(&out.join("site"), &mut p.report)?;
+        crate::site::render(&mut p, root, cache, &out.join("site"), now)?;
+
         p.report.issues.sort();
     }
     qa(&p, out, now, &suppressed)?;

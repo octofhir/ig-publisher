@@ -2,7 +2,7 @@
 
 `igpub` is a standalone Rust CLI for inspecting FHIR implementation guides and building R4 JSON packages and English development sites offline. It runs without a FHIR server, Java, Node, Ruby, or the OctoFHIR command suite.
 
-**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). The [site comparison](docs/us-core-site.md) covers US Core 6.1.0 with one pinned HL7 template family. Keep the HL7 Publisher for production QA and release publication.
+**Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). The [US Core site comparison](docs/us-core-semantics.md) checks 59 rendered profiles and full-site QA with one pinned HL7 template family. Link diagnostics still differ. Keep the HL7 Publisher for production QA and release publication.
 
 ## Try the clinic guide
 
@@ -66,7 +66,7 @@ igpub build path/to/guide --site --no-sushi
 igpub -ig path/to/guide -no-sushi -tx n/a -no-network
 ```
 
-Open `output/en/index.html` or serve `output/` locally. The site includes resource pages, a local link audit, downloads and `full-ig.zip`. The Java-style command returns 0 for a completed build with QA errors. Check `qa.json` or use `build --site` for strict exit codes. Omit `--site` from `build` or pass `-generation-off` with `-ig` to skip the site. A new build removes files listed in the previous site manifest.
+Open `output/en/index.html` or serve `output/` locally. The site includes profile views, offline ValueSet expansions, a local link audit, downloads and `full-ig.zip`. The `errs` field in `qa.json` excludes `broken-links`. Both contribute to strict build failure. The Java-style command returns 0 for a completed build with QA errors. Check `qa.json` or use `build --site` for strict exit codes. Omit `--site` from `build` or pass `-generation-off` with `-ig` to skip the site. A new build removes files listed in the previous site manifest.
 
 ## Scope
 

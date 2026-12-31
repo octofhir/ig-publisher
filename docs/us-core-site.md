@@ -1,5 +1,7 @@
 # US Core 6.1.0 site comparison
 
+See the [latest profile and full-site QA comparison](us-core-semantics.md). The measurements below describe the first Maki integration at `3822b29`.
+
 The first supported site target is a local, English R4 guide with ready JSON, flat page names and the pinned HL7 template family used by [US Core 6.1.0](https://github.com/HL7/US-Core/tree/7dd8da082d9ece3a9cde209d7f5b792c082988c2). See the [package-only results](us-core.md) for the previous QA comparison.
 
 ## Build a site

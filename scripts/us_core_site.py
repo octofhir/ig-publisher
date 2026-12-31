@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from reference import require
+from us_core_render import compare as compare_rendering
 
 LINK = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 ANCHOR = re.compile(r"""\s(?:id|name)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
@@ -236,7 +237,27 @@ def compare(java, native):
             not (left - right), f"{page} missing targets: {sorted(left - right)[:5]}"
         )
         navigation[page] = {"java": len(left), "native": len(right)}
+    rendering = compare_rendering(java, native)
+    qa = rendering["qa"]
+    # The Java QA log counts occurrences. The shared scan counts distinct targets.
+    residual = Counter()
+    for level, page, href, count in qa["java_only_locations"]:
+        url = urlsplit(href)
+        target = (
+            posixpath.normpath(posixpath.join(posixpath.dirname(page), url.path))
+            if url.path
+            else page
+        )
+        link = (page, target, url.fragment)
+        if level != "error" or link not in m | b:
+            residual["unexplained"] += count
+        elif link in n:
+            residual["resolves_in_native"] += count
+        else:
+            residual["absent_from_native"] += count
+    qa["java_only_link_check"] = residual
     return {
+        "rendering": rendering,
         "navigation": navigation,
         "snapshot_field_changes": dict(sorted(snapshot_changes.items())),
         "profiles": profiles,
@@ -272,3 +293,20 @@ if __name__ == "__main__":
     args = cli.parse_args()
     result = compare_pair(args.pair)
     print(json.dumps(result, indent=2))
+    rendered = result["rendering"]
+    require(
+        {k: v["tabs"] for k, v in rendered["tabs"]["summary"].items()}
+        == {"key": 49, "diff": 59, "snap": 59},
+        "Unexpected US Core tab coverage",
+    )
+    require(not rendered["tabs"]["differences"], "Profile semantics changed")
+    require(not rendered["expansions"]["differences"], "Expansion codes differ")
+    qa = rendered["qa"]
+    require(
+        not qa["non_link"]["java_only"] and not qa["non_link"]["native_only"],
+        "Non-link diagnostics differ",
+    )
+    require(
+        not qa["native_only"] and not qa["java_only_link_check"]["unexplained"],
+        "Unexplained site diagnostics",
+    )
