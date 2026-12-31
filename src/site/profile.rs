@@ -188,16 +188,20 @@ pub(super) fn slicing(e: &Value) -> String {
         return String::new();
     }
     let on = rows(&slice["discriminator"])
-        .map(|x| format!("{} at {}", esc(s(&x["type"])), esc(s(&x["path"]))))
+        .map(|x| format!("{}:{}", esc(s(&x["type"])), esc(s(&x["path"]))))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "<br/><b>Slicing</b> {}, {} {on}",
-        esc(s(&slice["rules"])),
+        "<br/><b>Slice:</b> {}, {} by {on}",
         if slice["ordered"] == true {
-            "ordered"
+            "Ordered"
         } else {
-            "unordered"
+            "Unordered"
+        },
+        match s(&slice["rules"]) {
+            "closed" => "Closed",
+            "openAtEnd" => "OpenAtEnd",
+            _ => "Open",
         }
     )
 }

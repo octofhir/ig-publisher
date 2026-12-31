@@ -91,7 +91,7 @@ fn row(cols: &[&str]) -> String {
             .collect::<String>()
     )
 }
-fn link(url: &str, jobs: &[Job]) -> String {
+pub(super) fn link(url: &str, jobs: &[Job]) -> String {
     let key = url.split('|').next().unwrap_or_default();
     if let Some(j) = jobs.iter().find(|j| j.v["url"] == key) {
         return format!(
@@ -99,6 +99,9 @@ fn link(url: &str, jobs: &[Job]) -> String {
             j.stem,
             esc(j.v["title"].as_str().unwrap_or(key))
         );
+    }
+    if let Some(href) = crate::narrative::external(key) {
+        return format!("<a href=\"{}\">{}</a>", esc(&href), esc(url));
     }
     if key.starts_with("https://") || key.starts_with("http://") {
         return format!("<a href=\"{}\">{}</a>", esc(key), esc(url));
@@ -163,7 +166,7 @@ fn binding_rows(out: &mut Vec<String>, path: &str, b: &Value, jobs: &[Job]) {
     }
 }
 
-fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
+pub(super) fn profile(job: &Job, jobs: &[Job], parts: &mut Parts, cache: &Path, narrative: bool) {
     let v = job.v;
     let diff = rows(&v["differential"]["element"])
         .map(|e| s(&e["id"]))
@@ -178,6 +181,9 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
         ("diff", "-diff", "-diff"),
         ("snapshot-by-key", "-key", "-key"),
     ] {
+        if narrative && scope != "diff" {
+            continue;
+        }
         let mut elements = Vec::new();
         let mut bindings = Vec::new();
         let mut constraints = BTreeMap::<String, (&Value, Vec<String>)>::new();
@@ -221,16 +227,8 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                 if e["isSummary"] == true { "Σ " } else { "" },
                 if e["constraint"].is_array() { "C" } else { "" }
             );
-            let mut types = Vec::new();
-            for ty in rows(&e["type"]) {
-                let mut t = esc(s(&ty["code"]));
-                for url in rows(&ty["profile"]).chain(rows(&ty["targetProfile"])) {
-                    t.push_str(&format!(" ({})", link(s(url), jobs)));
-                }
-                types.push(t);
-            }
-            let types = types.join(" | ");
             let mut short = esc(s(&e["short"]));
+            let types = types::display(v, e, jobs, &mut short, cache);
             if let Some(fields) = e.as_object() {
                 for (name, value) in fields {
                     if name.starts_with("fixed") || name.starts_with("pattern") {
@@ -241,7 +239,9 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                     }
                 }
             }
-            short.push_str(&profile::slicing(e));
+            if !differential || rules["slicing"].is_object() {
+                short.push_str(&profile::slicing(e));
+            }
             let b = &e["binding"];
             binding_rows(&mut bindings, &id, &rules["binding"], jobs);
             if let Some(url) = b["valueSet"].as_str() {
@@ -256,6 +256,19 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                     }
                 ));
             }
+            for ext in rows(&rules["binding"]["extension"]) {
+                let label = match s(&ext["url"]).rsplit('/').next() {
+                    Some("elementdefinition-minValueSet") => "Minimum",
+                    Some("elementdefinition-maxValueSet") => "Maximum",
+                    _ => continue,
+                };
+                if let Some(value) = ext["valueCanonical"]
+                    .as_str()
+                    .or_else(|| ext["valueUri"].as_str())
+                {
+                    short.push_str(&format!("<br/>{label} binding: {}", link(value, jobs)));
+                }
+            }
             for rule in rows(&rules["constraint"]) {
                 constraints
                     .entry(esc(s(&rule["key"])))
@@ -269,7 +282,9 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                 }
             }
             let actual = esc(key);
-            let target = if !display.ends_with("[x]")
+            let target = if narrative {
+                id.clone()
+            } else if !display.ends_with("[x]")
                 && scope != "snapshot"
                 && view.implicit.contains(display)
             {
@@ -313,14 +328,40 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                         "",
                         "",
                         "",
-                        &profile::slicing(e),
+                        "Content/Rules for all slices",
                     ]));
                     continue;
                 }
-                elements.push(row(&[&name, &flags, &card, &types, &short]));
+                let alternatives = rows(&e["type"]).count() > 1
+                    && display.ends_with("[x]")
+                    && (!differential || rules["type"].is_array());
+                elements.push(row(&[
+                    &name,
+                    &flags,
+                    &card,
+                    if alternatives { "" } else { &types },
+                    &short,
+                ]));
+                if alternatives {
+                    let base = display.trim_end_matches("[x]");
+                    for ty in rows(&e["type"]) {
+                        let mut code = s(&ty["code"]).to_string();
+                        if let Some(first) = code.get_mut(..1) {
+                            first.make_ascii_uppercase()
+                        }
+                        let choice = esc(&format!("{base}{code}"));
+                        elements.push(row(&[
+                            &format!("<span class=\"choice\">{choice}</span>"),
+                            "",
+                            "",
+                            &types::one(ty, jobs),
+                            "",
+                        ]));
+                    }
+                }
                 if all_slices {
                     let title = format!("{}<b>{id} — All Slices</b>", anchor(display));
-                    elements.push(row(&[&title, "", "", "", &profile::slicing(e)]));
+                    elements.push(row(&[&title, "", "", "", "Content/Rules for all slices"]));
                 }
                 if !differential
                     && e["slicing"].is_object()
@@ -328,7 +369,7 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                     && key != s(&e["path"])
                 {
                     let title = format!("{}<b>Slices for {id}</b>", anchor(s(&e["path"])));
-                    elements.push(row(&[&title, "", "", "", &profile::slicing(e)]));
+                    elements.push(row(&[&title, "", "", "", "Content/Rules for all slices"]));
                 }
             }
             if !display.ends_with("[x]")
@@ -389,10 +430,14 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
                 "Flags",
                 "Card.",
                 "Type",
-                "Description & Constraints",
+                "Description &amp; Constraints",
             ],
             &elements,
         );
+        if narrative {
+            add(scope, structure);
+            return;
+        }
         add(scope, structure.clone());
         add(
             &format!("{scope}-all"),
@@ -489,7 +534,15 @@ fn profile(job: &Job, jobs: &[Job], parts: &mut Parts) {
         add(&format!("pseudo-{f}"), String::new());
     }
 }
-pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts, expansion: Option<&Value>) -> Parts {
+pub(super) fn generate(
+    job: &Job,
+    jobs: &[Job],
+    raw: &Parts,
+    expansion: Option<&Value>,
+    usages: &xref::Usages,
+    terminology: &crate::narrative::Links,
+    cache: &Path,
+) -> Parts {
     let mut parts = Parts::new();
     let v = job.v;
     let stem = &job.stem;
@@ -639,7 +692,12 @@ pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts, expansion: Option<&
                     ));
                 }
                 let codes = rows(&group["concept"])
-                    .map(|c| row(&[&esc(s(&c["code"])), &esc(s(&c["display"]))]))
+                    .map(|c| {
+                        row(&[
+                            &terminology.code(s(&group["system"]), s(&c["code"])),
+                            &esc(s(&c["display"])),
+                        ])
+                    })
                     .collect::<Vec<_>>();
                 cld.push_str(&table(&["Code", "Display"], &codes));
             }
@@ -651,8 +709,8 @@ pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts, expansion: Option<&
         let list = rows(&expansion.unwrap_or(&v["expansion"])["contains"])
             .map(|c| {
                 row(&[
-                    &esc(s(&c["system"])),
-                    &esc(s(&c["code"])),
+                    &link(s(&c["system"]), jobs),
+                    &terminology.code(s(&c["system"]), s(&c["code"])),
                     &esc(s(&c["display"])),
                 ])
             })
@@ -666,51 +724,16 @@ pub(super) fn generate(job: &Job, jobs: &[Job], raw: &Parts, expansion: Option<&
             },
         );
     }
-    if let Some(url) = v["url"].as_str() {
-        let links = jobs
-            .iter()
-            .filter(|j| {
-                j.stem != *stem
-                    && [
-                        &j.v["baseDefinition"],
-                        &j.v["meta"]["profile"],
-                        &j.v["differential"],
-                        &j.v["compose"],
-                        &j.v["rest"],
-                    ]
-                    .iter()
-                    .any(|x| references(x, url))
-            })
-            .map(|j| {
-                format!(
-                    "<li><a href=\"{}.html\">{}</a></li>",
-                    j.stem,
-                    esc(j.v["title"].as_str().unwrap_or(&j.stem))
-                )
-            })
-            .collect::<String>();
-        let xref = if links.is_empty() {
-            links
-        } else {
-            format!("<p>Referenced by</p><ul>{links}</ul>")
-        };
+    if v["url"].is_string() {
+        let xref = usages.render(v);
         add("xref", xref.clone());
         add("sd-xref", xref);
     }
     if v["resourceType"] == "StructureDefinition" {
-        profile(job, jobs, &mut parts);
+        profile(job, jobs, &mut parts, cache, false);
     }
     parts
 }
-fn references(v: &Value, url: &str) -> bool {
-    match v {
-        Value::Array(a) => a.iter().any(|x| references(x, url)),
-        Value::Object(m) => m.values().any(|x| references(x, url)),
-        Value::String(x) => x.split('|').next() == Some(url),
-        _ => false,
-    }
-}
-
 fn collect_targets<'a>(v: &'a Value, out: &mut BTreeSet<&'a str>) {
     match v {
         Value::Array(a) => {

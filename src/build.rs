@@ -112,7 +112,7 @@ async fn generate(
     package::inherit_metadata(&mut p, now);
     snapshot::repair_slice_ids(&mut p)?;
     let deps = validation::load_dependencies(packages, &p, Some(cache))?;
-    crate::narrative::generate(&mut p);
+    let generated = crate::narrative::generate(&mut p, cache);
     validation::run(&mut p, &deps, true).await?;
     validation::publication_checks(&mut p);
     crate::qa::metadata(&mut p, &deps);
@@ -128,6 +128,7 @@ async fn generate(
     crate::publication::check(&mut p, cache, root)?;
     crate::publication::jira(&mut p, root)?;
     p.report.issues.sort();
+    crate::site::profile_narratives(&mut p, cache, &generated);
     package::write(&p, out, now)?;
     let suppressed = crate::messages::suppress(&mut p, root)?;
     if site {

@@ -1,0 +1,63 @@
+name: CLI binaries
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  archive:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin igpub
+      - name: Smoke test and package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "v$version" = "$GITHUB_REF_NAME"; fi
+          name="igpub-$version-$PLATFORM"
+          exe=igpub
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=igpub.exe; fi
+          mkdir dist
+          cp "target/$TARGET/release/$exe" .
+          if [[ "$PLATFORM" == macos-x64 ]]; then
+            lipo -verify_arch x86_64 "$exe"
+          else
+            test "$(./"$exe" --version)" = "igpub $version"
+            ./"$exe" doctor fixtures/r4 --json
+          fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z a -tzip "dist/$name.zip" "$exe" README.md docs
+          else
+            tar czf "dist/$name.tar.gz" "$exe" README.md docs
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: igpub-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error

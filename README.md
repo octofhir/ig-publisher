@@ -4,6 +4,17 @@
 
 **Development preview.** The R4 build writes a development package and QA. The offline, generation-disabled workflow has been compared with Java Publisher on the clinic fixtures, [SMART App Launch 2.2.0](docs/compatibility.md#smart-app-launch-220) and [US Core 6.1.0](docs/us-core.md). The [US Core site comparison](docs/us-core-semantics.md) checks 59 rendered profiles and full-site QA with one pinned HL7 template family. Link diagnostics still differ. Keep the HL7 Publisher for production QA and release publication.
 
+## Download the standalone CLI
+
+Get the archive for your CPU and operating system from [GitHub Releases](https://github.com/octofhir/ig-publisher/releases). Verify its SHA-256 against the published checksums before extracting it. Run `./igpub --version` on macOS or Linux, or `.\igpub.exe --version` on Windows. The macOS binaries are not notarized.
+
+```sh
+./igpub doctor /path/to/guide
+./igpub build /path/to/guide --site --no-sushi --package-cache-folder "$HOME/.fhir/packages"
+```
+
+The binary uses a local unpacked FHIR package cache. Guide dependencies and HL7 templates are separate downloads. Use a trusted project with R4 JSON inputs. See the [site setup](docs/us-core-site.md) for the required packages.
+
 ## Try the clinic guide
 
 Build with stable Rust. The first build needs access to the Rust crate registry and the pinned Maki Git revision, or a populated Cargo cache.

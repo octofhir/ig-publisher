@@ -18,6 +18,8 @@ mod fragments;
 mod inspection;
 mod links;
 mod profile;
+mod types;
+mod xref;
 pub(crate) use files::{archive_site, publish, remove_previous};
 type Parts = BTreeMap<String, String>;
 const BASE: &str = "fhir2.base.template#1.1.1";
@@ -364,8 +366,18 @@ pub(super) fn render(
             output(&templates, "chapter", &file, &site, &parts)?,
         )?;
     }
+    let terminology = crate::narrative::Links::index(p, cache);
+    let usages = xref::Usages::new(&jobs);
     for job in &jobs {
-        let additions = fragments::generate(job, &jobs, &parts, expanded.get(s(&job.v["url"])));
+        let additions = fragments::generate(
+            job,
+            &jobs,
+            &parts,
+            expanded.get(s(&job.v["url"])),
+            &usages,
+            &terminology,
+            cache,
+        );
         let keys = additions.keys().cloned().collect::<Vec<_>>();
         parts.extend(additions);
         for page in &job.pages {
@@ -390,4 +402,50 @@ struct Job<'a> {
     v: &'a Value,
     example: bool,
     pages: Vec<Page>,
+}
+
+/// Use the same differential hierarchy for package XHTML and site views.
+pub(crate) fn profile_narratives(p: &mut Project, cache: &Path, generated: &BTreeSet<String>) {
+    let jobs = p
+        .resources
+        .values()
+        .filter_map(|r| {
+            let v = &r.data;
+            let stem = format!("{}-{}", s(&v["resourceType"]), s(&v["id"]));
+            safe(&stem).then_some(Job {
+                stem,
+                v,
+                example: false,
+                pages: Vec::new(),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut result = Vec::new();
+    for key in generated {
+        let v = &p.resources[key].data;
+        if !v["snapshot"]["element"].is_array() {
+            continue;
+        }
+        let Some(job) = jobs.iter().find(|j| std::ptr::eq(j.v, v)) else {
+            continue;
+        };
+        let mut parts = Parts::new();
+        fragments::profile(job, &jobs, &mut parts, cache, true);
+        if let Some(table) = parts
+            .get(&format!("{}-diff-en.xhtml", job.stem))
+            .filter(|x| !x.is_empty())
+        {
+            let table = table.replace(" data-fhir=\"generated\"", "");
+            result.push((
+                key,
+                format!(
+                    r#"<div xmlns="http://www.w3.org/1999/xhtml"><h2>{}</h2>{table}</div>"#,
+                    esc(v["title"].as_str().unwrap_or(&job.stem))
+                ),
+            ));
+        }
+    }
+    for (key, html) in result {
+        p.resources.get_mut(key).unwrap().data["text"]["div"] = Value::String(html);
+    }
 }
